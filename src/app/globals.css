@@ -141,6 +141,17 @@ body {
   opacity: 0.55;
 }
 
+.clinical-input {
+  min-height: 44px;
+  border-radius: var(--radius);
+  border-color: var(--color-border-strong);
+  background-color: var(--color-card);
+  color: var(--color-foreground);
+  transition:
+    border-color 160ms var(--ease-out),
+    box-shadow 160ms var(--ease-out);
+}
+
 .clinical-card {
   background-color: var(--color-card);
   border: 1px solid var(--color-border);

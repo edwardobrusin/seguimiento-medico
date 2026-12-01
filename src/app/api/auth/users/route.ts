@@ -4,8 +4,10 @@ import { getActorLabel, requireAdmin } from "@/lib/auth/session";
 import { AuthService } from "@/lib/services/auth.service";
 import { formatApiError } from "@/lib/api-error";
 import { NO_STORE_HEADERS, safeRevalidateHome } from "@/lib/vercel-cache";
+import { optionalNonEmptyString } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
+export const revalidate = 0;
 export const preferredRegion = "iad1";
 
 const usersActionSchema = z.discriminatedUnion("action", [
@@ -15,9 +17,9 @@ const usersActionSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("update_user"),
     user_id: z.string().uuid(),
-    username: z.string().min(3).max(64).optional(),
-    display_name: z.string().min(1).max(120).optional(),
-    new_password: z.string().min(6).max(200).optional(),
+    username: optionalNonEmptyString(z.string().trim().min(3).max(64)),
+    display_name: optionalNonEmptyString(z.string().trim().min(1).max(120)),
+    new_password: optionalNonEmptyString(z.string().min(6).max(200)),
   }),
 ]);
 

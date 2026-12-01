@@ -835,10 +835,27 @@ export function CommandCenterView({
               <p>No hay tomas registradas para {snapshot.target_date}.</p>
               <button
                 type="button"
-                onClick={() => onGenerateTodayLogs(snapshot.target_date)}
+                disabled={busyKey === "gen-today-cmd"}
+                onClick={async () => {
+                  setBusyKey("gen-today-cmd");
+                  try {
+                    await onGenerateTodayLogs(snapshot.target_date);
+                  } catch {
+                    // Toast global muestra el error
+                  } finally {
+                    setBusyKey(null);
+                  }
+                }}
                 className="clinical-btn inline-flex items-center gap-2 px-4 bg-[#0E7490] hover:bg-[#155E75] text-white text-[14px] font-bold"
               >
-                <RefreshCw className="w-4 h-4" strokeWidth={1.85} aria-hidden="true" />
+                <RefreshCw
+                  className={cn(
+                    "w-4 h-4",
+                    busyKey === "gen-today-cmd" && "animate-spin"
+                  )}
+                  strokeWidth={1.85}
+                  aria-hidden="true"
+                />
                 Generar tomas para {snapshot.target_date}
               </button>
             </div>

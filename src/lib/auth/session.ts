@@ -22,13 +22,22 @@ export class AuthError extends Error {
 }
 
 function getSessionSecret(): string {
-  return (
+  const configured =
     process.env.AUTH_SESSION_SECRET?.trim() ||
     process.env.CRON_SECRET?.trim() ||
-    process.env.TELEGRAM_WEBHOOK_SECRET?.trim() ||
-    process.env.DATABASE_URL?.trim() ||
-    "clinical-local-session-secret-v1"
-  );
+    process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
+
+  if (configured) {
+    return configured;
+  }
+
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      "AUTH_SESSION_SECRET es obligatoria en produccion para firmar sesiones."
+    );
+  }
+
+  return "clinical-local-dev-session-secret";
 }
 
 function signPayload(payloadB64: string): string {

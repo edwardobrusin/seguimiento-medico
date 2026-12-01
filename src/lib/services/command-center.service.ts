@@ -908,6 +908,13 @@ export async function getCommandCenterSnapshot(
   );
 
   const isAdmin = viewerRole === "ADMIN";
+  const dbMode = getDbMode();
+  const environment: "VERCEL_PROD" | "VERCEL_PREVIEW" | "LOCAL" =
+    process.env.VERCEL === "1"
+      ? process.env.VERCEL_ENV === "production"
+        ? "VERCEL_PROD"
+        : "VERCEL_PREVIEW"
+      : "LOCAL";
   const todayClusters = (parsed.today_clusters ?? []).map((block) =>
     isAdmin ? block : { ...block, telegram_notification: null }
   );
@@ -915,10 +922,20 @@ export async function getCommandCenterSnapshot(
   return {
     generated_at: new Date().toISOString(),
     target_date: dateStr,
-    db_mode: getDbMode(),
+    db_mode: dbMode,
     telegram_configured: isAdmin
       ? Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim())
       : false,
+    systemDiagnostics: isAdmin
+      ? {
+          dbEngine: dbMode === "NEON_POOL" ? "NEON_POOL" : "PGLITE_LOCAL",
+          environment,
+          webhookConfigured: Boolean(
+            process.env.TELEGRAM_BOT_TOKEN?.trim() &&
+              process.env.TELEGRAM_WEBHOOK_SECRET?.trim()
+          ),
+        }
+      : null,
     today_clusters: todayClusters,
     unclustered_today_intakes: parsed.unclustered_today_intakes ?? [],
     resting_medications_today: restingMedicationsToday,

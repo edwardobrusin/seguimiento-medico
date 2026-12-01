@@ -5,6 +5,7 @@ import { getCommandCenterSnapshot } from "@/lib/services/command-center.service"
 import { NO_STORE_HEADERS } from "@/lib/vercel-cache";
 
 export const dynamic = "force-dynamic";
+export const revalidate = 0;
 export const preferredRegion = "iad1";
 
 export async function GET(req: Request) {

@@ -5,39 +5,41 @@ import { formatApiError } from "@/lib/api-error";
 import { DoseClusteringService } from "@/lib/services/dose-clustering.service";
 import { MedicationVersionService } from "@/lib/services/medication-version.service";
 import { NO_STORE_HEADERS, safeRevalidateHome } from "@/lib/vercel-cache";
+import {
+  optionalNullableDateStr,
+  optionalNullableNumber,
+  optionalNullableString,
+} from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
+export const revalidate = 0;
 export const preferredRegion = "iad1";
 
 const medPayloadFields = {
-  name: z.string().min(1).max(150),
-  active_ingredient: z.string().max(150).nullable().optional(),
-  presentation: z.string().min(1).max(80),
-  units_per_package: z.number().positive().nullable().optional(),
-  package_price: z.number().min(0).nullable().optional(),
-  dose_amount: z.number().positive(),
-  current_stock: z.number().min(0).nullable().optional(),
+  name: z.string().trim().min(1).max(150),
+  active_ingredient: optionalNullableString(150),
+  presentation: z.string().trim().min(1).max(80),
+  units_per_package: optionalNullableNumber(z.number().positive()),
+  package_price: optionalNullableNumber(z.number().min(0)),
+  dose_amount: z.coerce.number().positive(),
+  current_stock: optionalNullableNumber(z.number().min(0)),
   frequency_type: z.enum([
     "FIXED_HOURS",
     "DAILY_SLOTS",
     "INTERVAL_DAYS",
     "INTERVAL_WEEKS",
   ]),
-  frequency_value: z.number().int().positive(),
-  tolerance_window_mins: z.number().int().min(0).max(180).default(30),
+  frequency_value: z.coerce.number().int().positive(),
+  tolerance_window_mins: z.coerce.number().int().min(0).max(180).default(30),
   intake_rule: z
     .enum(["NONE", "FASTING", "WITH_FOOD", "SEPARATE_FROM_OTHERS"])
     .default("NONE"),
   active_days: z.array(z.number().int().min(0).max(6)).nullable().optional(),
-  schedule_start_date: z
-    .string()
-    .regex(/^\d{4}-\d{2}-\d{2}$/)
-    .nullable()
-    .optional(),
-  preferred_pharmacy: z.string().max(150).nullable().optional(),
-  purchase_priority: z.number().int().min(1).max(3).default(2),
-  safety_buffer_days: z.number().int().min(1).max(60).default(7),
-  clinical_notes: z.string().nullable().optional(),
+  schedule_start_date: optionalNullableDateStr(),
+  preferred_pharmacy: optionalNullableString(150),
+  purchase_priority: z.coerce.number().int().min(1).max(3).default(2),
+  safety_buffer_days: z.coerce.number().int().min(1).max(60).default(7),
+  clinical_notes: optionalNullableString(),
   ideal_times: z.array(z.string()).optional(),
   event_linked_only: z.boolean().optional(),
 };
@@ -60,7 +62,7 @@ const medicationActionSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("adjust_stock"),
     medication_id: z.string().uuid(),
-    exact_stock: z.number().min(0).nullable(),
+    exact_stock: optionalNullableNumber(z.number().min(0)).transform((v) => v ?? null),
     reason: z.string().max(250).default("Conteo fisico manual"),
   }),
   z.object({

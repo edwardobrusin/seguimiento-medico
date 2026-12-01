@@ -1,4 +1,4 @@
-import { query, withTransaction } from "@/lib/db/client";
+import { query, withTransaction, type DbExecutor } from "@/lib/db/client";
 import { INTAKE_RULE_LABEL } from "@/lib/clinical-labels";
 import {
   calculateEffectiveDailyRate,
@@ -149,6 +149,70 @@ function defaultIdealTimesForFrequency(
 }
 
 export class DoseClusteringService {
+  private static async syncRestockAlertState(
+    executor: Pick<DbExecutor, "query">,
+    med: Medication,
+    actor: string
+  ): Promise<
+    Array<{
+      id: string;
+      title: string;
+      message: string;
+      status: string;
+      telegram_message_ids: unknown;
+    }>
+  > {
+    if (
+      !med.is_active ||
+      med.current_stock === null ||
+      med.days_of_supply_remaining === null ||
+      med.days_of_supply_remaining > 7
+    ) {
+      const notifRes = await executor.query<{
+        id: string;
+        title: string;
+        message: string;
+        status: string;
+        telegram_message_ids: unknown;
+      }>(
+        `WITH prev AS (
+           SELECT id, title, message, status, telegram_message_ids
+           FROM notification_queue
+           WHERE source_type = 'RESTOCK_ALERT'
+             AND source_id = $1::uuid
+             AND status IN ('QUEUED', 'SENT')
+         )
+         UPDATE notification_queue nq
+         SET status = 'ACKNOWLEDGED',
+             acknowledged_at = NOW(),
+             acknowledged_by_chat_id = $2
+         FROM prev
+         WHERE nq.id = prev.id
+         RETURNING prev.id, prev.title, prev.message, prev.status, prev.telegram_message_ids`,
+        [med.id, actor]
+      );
+      return notifRes.rows.filter((n) => n.status === "SENT");
+    }
+
+    const todayStr = getClinicalDateParts("America/Mexico_City").dateStr;
+    await executor.query(
+      `INSERT INTO notification_queue (
+         source_type, source_id, stage, trigger_at, title, message, callback_action_payload, idempotency_key
+       ) VALUES (
+         'RESTOCK_ALERT', $1::uuid, 'LOW_STOCK_7D', NOW(),
+         $2, $3, $4, $5
+       ) ON CONFLICT (idempotency_key) DO NOTHING`,
+      [
+        med.id,
+        `[ALERTA DE RESTOCK CRITICO] ${med.name}`,
+        `Inventario actual: ${med.current_stock} (${med.presentation}). Cobertura estimada: ${med.days_of_supply_remaining} dias. Se requiere reabastecimiento inmediato.`,
+        `ack_restock:${med.id}`,
+        `RESTOCK_${med.id}_${todayStr}`,
+      ]
+    );
+    return [];
+  }
+
   static calculateDailyConsumptionRate(
     doseAmount: number,
     frequencyType: MedFrequencyType,
@@ -348,6 +412,26 @@ export class DoseClusteringService {
     }
 
     await this.generateDailyIntakeLogsAndAlerts();
+    const closedSentNotifs = await this.syncRestockAlertState(
+      { query },
+      medication,
+      ctx.actor
+    );
+    if (closedSentNotifs.length > 0 && medication.current_stock !== null) {
+      const { TelegramNotificationService } = await import(
+        "./telegram-notification.service"
+      );
+      await TelegramNotificationService.syncRestockFromWeb(
+        {
+          id: medication.id,
+          name: medication.name,
+          presentation: medication.presentation,
+          current_stock: medication.current_stock,
+          days_of_supply_remaining: medication.days_of_supply_remaining ?? 0,
+        },
+        closedSentNotifs
+      );
+    }
 
     const afterSnap = await MedicationVersionService.buildMedicationSnapshot(
       medication.id
@@ -1154,60 +1238,7 @@ export class DoseClusteringService {
       );
       const updated = normalizeMedicationRow(res.rows[0]);
 
-      let closedSent: Array<{
-        id: string;
-        title: string;
-        message: string;
-        status: string;
-        telegram_message_ids: unknown;
-      }> = [];
-
-      if (
-        updated.days_of_supply_remaining === null ||
-        updated.days_of_supply_remaining > 7
-      ) {
-        const notifRes = await tx.query<{
-          id: string;
-          title: string;
-          message: string;
-          status: string;
-          telegram_message_ids: unknown;
-        }>(
-          `WITH prev AS (
-             SELECT id, title, message, status, telegram_message_ids
-             FROM notification_queue
-             WHERE source_type = 'RESTOCK_ALERT'
-               AND source_id = $1::uuid
-               AND status IN ('QUEUED', 'SENT')
-           )
-           UPDATE notification_queue nq
-           SET status = 'ACKNOWLEDGED',
-               acknowledged_at = NOW(),
-               acknowledged_by_chat_id = $2
-           FROM prev
-           WHERE nq.id = prev.id
-           RETURNING prev.id, prev.title, prev.message, prev.status, prev.telegram_message_ids`,
-          [medicationId, ctx.actor]
-        );
-        closedSent = notifRes.rows.filter((n) => n.status === "SENT");
-      } else if (updated.days_of_supply_remaining <= 7) {
-        const todayStr = getClinicalDateParts("America/Mexico_City").dateStr;
-        await tx.query(
-          `INSERT INTO notification_queue (
-             source_type, source_id, stage, trigger_at, title, message, callback_action_payload, idempotency_key
-           ) VALUES (
-             'RESTOCK_ALERT', $1::uuid, 'LOW_STOCK_7D', NOW(),
-             $2, $3, $4, $5
-           ) ON CONFLICT (idempotency_key) DO NOTHING`,
-          [
-            updated.id,
-            `[ALERTA DE RESTOCK CRITICO] ${updated.name}`,
-            `Inventario ajustado: ${updated.current_stock} (${updated.presentation}). Cobertura estimada: ${updated.days_of_supply_remaining} dias.`,
-            `ack_restock:${updated.id}`,
-            `RESTOCK_${updated.id}_${todayStr}`,
-          ]
-        );
-      }
+      const closedSent = await this.syncRestockAlertState(tx, updated, ctx.actor);
 
       const afterSnap = await MedicationVersionService.buildMedicationSnapshot(
         medicationId,

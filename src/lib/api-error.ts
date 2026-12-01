@@ -21,6 +21,9 @@ export function formatApiError(
   }
 
   if (err instanceof Error) {
+    if (err.message.startsWith("CONFIG_ERROR:")) {
+      return { status: 500, message: err.message };
+    }
     return { status: 400, message: err.message || fallback };
   }
 

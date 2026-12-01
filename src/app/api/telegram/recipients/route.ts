@@ -6,6 +6,7 @@ import { TelegramNotificationService } from "@/lib/services/telegram-notificatio
 import { NO_STORE_HEADERS, safeRevalidateHome } from "@/lib/vercel-cache";
 
 export const dynamic = "force-dynamic";
+export const revalidate = 0;
 export const preferredRegion = "iad1";
 
 const recipientActionSchema = z.discriminatedUnion("action", [
@@ -28,6 +29,13 @@ const recipientActionSchema = z.discriminatedUnion("action", [
     full_name: z.string().min(1).max(120),
     role: z.string().min(1).max(60),
     telegram_chat_id: z.string().min(1).max(64),
+    receive_med_reminders: z.boolean().optional(),
+    receive_restock_alerts: z.boolean().optional(),
+    receive_event_reminders: z.boolean().optional(),
+    receive_topic_reminders: z.boolean().optional(),
+    receive_missed_block_alerts: z.boolean().optional(),
+    receive_weekly_report: z.boolean().optional(),
+    receive_change_alerts: z.boolean().optional(),
   }),
   z.object({
     action: z.literal("delete"),
@@ -50,6 +58,9 @@ const recipientActionSchema = z.discriminatedUnion("action", [
   }),
   z.object({
     action: z.literal("test_connection"),
+  }),
+  z.object({
+    action: z.literal("get_webhook_info"),
   }),
   z.object({
     action: z.literal("register_webhook"),
@@ -111,6 +122,13 @@ export async function POST(req: Request) {
           full_name: body.full_name,
           role: body.role,
           telegram_chat_id: body.telegram_chat_id,
+          receive_med_reminders: body.receive_med_reminders,
+          receive_restock_alerts: body.receive_restock_alerts,
+          receive_event_reminders: body.receive_event_reminders,
+          receive_topic_reminders: body.receive_topic_reminders,
+          receive_missed_block_alerts: body.receive_missed_block_alerts,
+          receive_weekly_report: body.receive_weekly_report,
+          receive_change_alerts: body.receive_change_alerts,
         },
         actor
       );
@@ -151,6 +169,11 @@ export async function POST(req: Request) {
         body.base_url
       );
       return NextResponse.json(result, { headers: NO_STORE_HEADERS });
+    }
+
+    if (body.action === "get_webhook_info") {
+      const info = await TelegramNotificationService.getWebhookInfo();
+      return NextResponse.json(info, { headers: NO_STORE_HEADERS });
     }
 
     if (body.action === "retry_notification") {

@@ -26,7 +26,19 @@ declare global {
   var __clinicalDbInitPromise: Promise<void> | undefined;
 }
 
+function isProductionDbRequired(): boolean {
+  if (process.env.VERCEL === "1") {
+    return true;
+  }
+  return (
+    process.env.NODE_ENV === "production" && process.env.FORCE_PGLITE !== "1"
+  );
+}
+
 function getDatabaseUrl(): string | null {
+  if (process.env.FORCE_PGLITE === "1" && process.env.VERCEL !== "1") {
+    return null;
+  }
   const url = process.env.DATABASE_URL?.trim();
   if (!url) return null;
   if (!url.startsWith("postgres://") && !url.startsWith("postgresql://")) {
@@ -36,13 +48,26 @@ function getDatabaseUrl(): string | null {
 }
 
 export function getDbMode(): DbMode {
-  return getDatabaseUrl() ? "NEON_POOL" : "LOCAL_POSTGRES";
+  const url = getDatabaseUrl();
+  if (url) {
+    return "NEON_POOL";
+  }
+  if (isProductionDbRequired()) {
+    throw new Error(
+      "CONFIG_ERROR: DATABASE_URL no esta configurada en produccion. Se bloquea fallback a PGlite para evitar perdida de datos."
+    );
+  }
+  return "LOCAL_POSTGRES";
 }
 
 function getNeonPool(): Pool {
   const url = getDatabaseUrl();
   if (!url) {
-    throw new Error("DATABASE_URL no configurado para Neon Pool.");
+    throw new Error(
+      isProductionDbRequired()
+        ? "CONFIG_ERROR: DATABASE_URL no esta configurada en produccion. Se bloquea fallback a PGlite para evitar perdida de datos."
+        : "DATABASE_URL no configurado para Neon Pool."
+    );
   }
   if (!globalThis.__clinicalNeonPool) {
     globalThis.__clinicalNeonPool = new Pool({

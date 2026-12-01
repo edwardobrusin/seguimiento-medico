@@ -6,11 +6,13 @@ import {
   BellRing,
   Check,
   Clock,
+  Database,
   Edit3,
   FileBarChart2,
   Globe,
   Plus,
   RefreshCw,
+  SearchCheck,
   Send,
   Settings2,
   Terminal,
@@ -67,7 +69,12 @@ interface TelegramConfigViewProps {
   onCancelNotification: (notifId: string) => Promise<void>;
   onDeleteNotification: (notifId: string) => Promise<void>;
   onPurgeAcknowledged: () => Promise<{ purgedCount: number }>;
-  onDispatchQueue: () => Promise<{ dispatched: number; mode: string }>;
+  onDispatchQueue: () => Promise<{
+    dispatched: number;
+    failed: number;
+    mode: string;
+    errors?: Array<{ id: string; title: string; error: string }>;
+  }>;
   onSimulateWebhook: (payload: {
     type: "callback" | "command";
     callback_data?: string;
@@ -78,6 +85,15 @@ interface TelegramConfigViewProps {
     configured: boolean;
     ok: boolean;
     botUsername?: string;
+    detail: string;
+  }>;
+  onGetWebhookInfo: () => Promise<{
+    configured: boolean;
+    ok: boolean;
+    url: string;
+    pending_update_count: number;
+    last_error_message: string | null;
+    last_error_date: number | null;
     detail: string;
   }>;
   onRegisterVercelWebhook: (baseUrl: string) => Promise<{
@@ -145,6 +161,7 @@ export function TelegramConfigView({
   onDispatchQueue,
   onSimulateWebhook,
   onTestConnection,
+  onGetWebhookInfo,
   onRegisterVercelWebhook,
   onUpdateMonitoringSettings,
   onSendWeeklyReportNow,
@@ -196,6 +213,28 @@ export function TelegramConfigView({
   );
   const [webhookBaseUrl, setWebhookBaseUrl] = useState("");
   const [diagOutput, setDiagOutput] = useState<string | null>(null);
+  const [webhookInfo, setWebhookInfo] = useState<{
+    configured: boolean;
+    ok: boolean;
+    url: string;
+    pending_update_count: number;
+    last_error_message: string | null;
+    last_error_date: number | null;
+    detail: string;
+  } | null>(null);
+  const [dispatchSummary, setDispatchSummary] = useState<{
+    dispatched: number;
+    failed: number;
+    mode: string;
+    errors: Array<{ id: string; title: string; error: string }>;
+  } | null>(null);
+
+  const diag = snapshot.systemDiagnostics ?? {
+    dbEngine:
+      snapshot.db_mode === "NEON_POOL" ? "NEON_POOL" : "PGLITE_LOCAL",
+    environment: "LOCAL" as const,
+    webhookConfigured: snapshot.telegram_configured,
+  };
 
   const mon = snapshot.alert_monitoring_settings ?? {
     id: 1,
@@ -309,8 +348,10 @@ export function TelegramConfigView({
       setMonError("La tolerancia de bloque atrasado debe estar entre 10 y 360 minutos.");
       return;
     }
-    const day = Number.parseInt(mWeeklyDay, 10);
-    const hour = Number.parseInt(mWeeklyHour, 10);
+    const parsedDay = Number.parseInt(mWeeklyDay, 10);
+    const parsedHour = Number.parseInt(mWeeklyHour, 10);
+    const safeDay = Number.isFinite(parsedDay) ? parsedDay : 0;
+    const safeHour = Number.isFinite(parsedHour) ? parsedHour : 20;
     setSavingMon(true);
     try {
       await onUpdateMonitoringSettings({
@@ -318,8 +359,8 @@ export function TelegramConfigView({
         missed_block_grace_mins: grace,
         missed_block_alerts_enabled: mMissedEnabled,
         weekly_report_enabled: mWeeklyEnabled,
-        weekly_report_day: Math.max(0, Math.min(6, day || 0)),
-        weekly_report_hour: Math.max(0, Math.min(23, hour || 20)),
+        weekly_report_day: Math.max(0, Math.min(6, safeDay)),
+        weekly_report_hour: Math.max(0, Math.min(23, safeHour)),
         notify_admin_on_patient_change: mChangeNotify,
       });
       setMonModalOpen(false);
@@ -384,15 +425,21 @@ export function TelegramConfigView({
             <IconActionButton
               icon={Send}
               label="Despachar notificaciones en cola ahora"
-              shortLabel="Despachar Cola"
+              shortLabel="Despachar Cola Ahora"
               tone="info"
               loading={busyKey === "dispatch"}
               onClick={async () => {
                 setBusyKey("dispatch");
                 try {
                   const res = await onDispatchQueue();
+                  setDispatchSummary({
+                    dispatched: res.dispatched,
+                    failed: res.failed ?? 0,
+                    mode: res.mode,
+                    errors: res.errors ?? [],
+                  });
                   setDiagOutput(
-                    `Despacho completado (${res.mode}): ${res.dispatched} notificaciones enviadas.`
+                    `Despacho completado (${res.mode}): ${res.dispatched} enviadas, ${res.failed ?? 0} fallidas.`
                   );
                 } catch {
                   // Toast
@@ -412,47 +459,155 @@ export function TelegramConfigView({
           </div>
         </div>
 
-        {/* Registro de Webhook Vercel */}
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-[#E2E8F0]">
-          <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
-            <Globe className="w-4 h-4 text-[#0E7490] shrink-0" aria-hidden="true" />
-            <label htmlFor="tg-webhook-url" className="sr-only">
-              URL publica de Vercel para registrar webhook
-            </label>
-            <input
-              id="tg-webhook-url"
-              type="url"
-              value={webhookBaseUrl}
-              onChange={(e) => setWebhookBaseUrl(e.target.value)}
-              placeholder="https://tu-proyecto.vercel.app (opcional, vacio usa URL actual)"
-              className="clinical-input max-w-md flex-1 border border-[#CBD5E1] px-3 text-[13px] font-mono"
-            />
-            <button
-              type="button"
-              disabled={busyKey === "reg-webhook"}
-              onClick={async () => {
-                setBusyKey("reg-webhook");
-                try {
-                  const res = await onRegisterVercelWebhook(
-                    webhookBaseUrl.trim() || window.location.origin
-                  );
-                  setDiagOutput(`${res.detail} (${res.webhook_url})`);
-                } catch {
-                  // Toast
-                } finally {
-                  setBusyKey(null);
-                }
-              }}
-              className="clinical-btn px-3 border border-[#CBD5E1] bg-[#F8FAFC] hover:bg-[#F1F5F9] text-[13px] font-semibold text-[#0F172A]"
+        {/* Diagnostico de Base de Datos y Entorno (Solo Admin) */}
+        <div className="flex flex-wrap items-center gap-2.5 px-3 py-2 rounded-[6px] bg-[#F8FAFC] border border-[#E2E8F0] text-[12px] font-mono text-[#334155]">
+          <Database className="w-3.5 h-3.5 text-[#0E7490] shrink-0" aria-hidden="true" />
+          <span>
+            Base de datos activa:{" "}
+            <strong
+              className={cn(
+                diag.dbEngine === "NEON_POOL" ? "text-[#065F46]" : "text-[#92400E]"
+              )}
             >
-              Registrar Webhook
-            </button>
+              {diag.dbEngine}
+            </strong>
+          </span>
+          <span className="text-[#CBD5E1]">|</span>
+          <span>
+            Entorno: <strong className="text-[#0F172A]">{diag.environment}</strong>
+          </span>
+          <span className="text-[#CBD5E1]">|</span>
+          <span>
+            Secretos Webhook:{" "}
+            <strong
+              className={cn(
+                diag.webhookConfigured ? "text-[#065F46]" : "text-[#92400E]"
+              )}
+            >
+              {diag.webhookConfigured ? "COMPLETOS" : "INCOMPLETOS"}
+            </strong>
+          </span>
+        </div>
+
+        {/* Registro y Verificacion de Webhook Vercel */}
+        <div className="space-y-3 pt-3 border-t border-[#E2E8F0]">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
+              <Globe className="w-4 h-4 text-[#0E7490] shrink-0" aria-hidden="true" />
+              <label htmlFor="tg-webhook-url" className="sr-only">
+                URL publica de Vercel para registrar webhook
+              </label>
+              <input
+                id="tg-webhook-url"
+                type="url"
+                value={webhookBaseUrl}
+                onChange={(e) => setWebhookBaseUrl(e.target.value)}
+                placeholder="https://tu-proyecto.vercel.app (opcional, vacio usa URL actual)"
+                className="clinical-input max-w-md flex-1 border border-[#CBD5E1] px-3 text-[13px] font-mono"
+              />
+              <button
+                type="button"
+                disabled={busyKey === "reg-webhook"}
+                onClick={async () => {
+                  setBusyKey("reg-webhook");
+                  try {
+                    const res = await onRegisterVercelWebhook(
+                      webhookBaseUrl.trim() || window.location.origin
+                    );
+                    setDiagOutput(`${res.detail} (${res.webhook_url})`);
+                  } catch {
+                    // Toast
+                  } finally {
+                    setBusyKey(null);
+                  }
+                }}
+                className="clinical-btn px-3 border border-[#CBD5E1] bg-[#F8FAFC] hover:bg-[#F1F5F9] text-[13px] font-semibold text-[#0F172A]"
+              >
+                Registrar Webhook
+              </button>
+              <button
+                type="button"
+                disabled={busyKey === "check-webhook"}
+                onClick={async () => {
+                  setBusyKey("check-webhook");
+                  try {
+                    const info = await onGetWebhookInfo();
+                    setWebhookInfo(info);
+                    setDiagOutput(info.detail);
+                  } catch {
+                    // Toast
+                  } finally {
+                    setBusyKey(null);
+                  }
+                }}
+                className="clinical-btn inline-flex items-center gap-1.5 px-3 border border-[#0E7490] bg-[#ECFEFF] hover:bg-[#CFFAFE] text-[13px] font-semibold text-[#155E75]"
+              >
+                <SearchCheck className="w-4 h-4" aria-hidden="true" />
+                {busyKey === "check-webhook"
+                  ? "Verificando..."
+                  : "Verificar Estado Real del Webhook"}
+              </button>
+            </div>
+
+            {diagOutput && (
+              <span className="text-[12px] font-mono text-[#065F46] bg-[#ECFDF5] border border-[#A7F3D0] px-2.5 py-1 rounded-[4px]">
+                {diagOutput}
+              </span>
+            )}
           </div>
 
-          {diagOutput && (
-            <span className="text-[12px] font-mono text-[#065F46] bg-[#ECFDF5] border border-[#A7F3D0] px-2.5 py-1 rounded-[4px]">
-              {diagOutput}
-            </span>
+          {webhookInfo && (
+            <div
+              className={cn(
+                "p-3 rounded-[6px] border text-[12px] font-mono space-y-1",
+                webhookInfo.last_error_message || !webhookInfo.ok
+                  ? "bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]"
+                  : "bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]"
+              )}
+            >
+              <div>
+                <strong>Estado Real del Webhook (getWebhookInfo):</strong>{" "}
+                {webhookInfo.detail}
+              </div>
+              <div>
+                URL registrada:{" "}
+                <strong>{webhookInfo.url || "(ninguna registrada)"}</strong> |{" "}
+                pending_update_count:{" "}
+                <strong>{webhookInfo.pending_update_count}</strong>
+              </div>
+              {webhookInfo.last_error_message && (
+                <div>
+                  last_error_message:{" "}
+                  <strong>{webhookInfo.last_error_message}</strong>
+                </div>
+              )}
+            </div>
+          )}
+
+          {dispatchSummary && (
+            <div
+              className={cn(
+                "p-3 rounded-[6px] border text-[12px] font-mono space-y-1",
+                dispatchSummary.failed > 0
+                  ? "bg-[#FFFBEB] border-[#FDE68A] text-[#92400E]"
+                  : "bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]"
+              )}
+            >
+              <div>
+                <strong>Resultado de Despacho ({dispatchSummary.mode}):</strong>{" "}
+                Enviados: <strong>{dispatchSummary.dispatched}</strong> | Fallidos:{" "}
+                <strong>{dispatchSummary.failed}</strong>
+              </div>
+              {dispatchSummary.errors.length > 0 && (
+                <ul className="list-disc pl-5 space-y-0.5 text-[#991B1B]">
+                  {dispatchSummary.errors.map((errItem) => (
+                    <li key={errItem.id}>
+                      {errItem.title}: {errItem.error}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           )}
         </div>
       </section>
@@ -849,7 +1004,13 @@ export function TelegramConfigView({
                   <p className="text-[12px] text-[#64748B] font-mono tabular-nums">
                     Programada: {formatDateTimeEs(n.trigger_at)}
                     {n.sent_at ? ` | Enviada: ${formatDateTimeEs(n.sent_at)}` : ""}
+                    {n.retry_count > 0 ? ` | Reintentos: ${n.retry_count}` : ""}
                   </p>
+                  {n.last_error && (
+                    <p className="text-[12px] font-mono text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] px-2 py-1 rounded-[4px] break-words">
+                      last_error: {n.last_error}
+                    </p>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
@@ -1009,71 +1170,78 @@ export function TelegramConfigView({
             </div>
           </div>
 
-          {!editingRec && (
-            <div className="p-3.5 rounded-[6px] border border-[#E2E8F0] bg-[#F8FAFC] space-y-2 text-[13px]">
-              <p className="font-semibold text-[#0F172A]">
-                Suscripciones iniciales:
-              </p>
-              <label className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={rMed}
-                  onChange={(e) => setRMed(e.target.checked)}
-                  className="w-4 h-4 accent-[#0E7490]"
-                />
-                Recordatorios de bloques de toma
-              </label>
-              <label className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={rEvent}
-                  onChange={(e) => setREvent(e.target.checked)}
-                  className="w-4 h-4 accent-[#0E7490]"
-                />
-                Recordatorios de citas (-7d, -3d, -1d, hoy)
-              </label>
-              {rRole !== "PATIENT" && (
-                <>
-                  <label className="flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={rMissed}
-                      onChange={(e) => setRMissed(e.target.checked)}
-                      className="w-4 h-4 accent-[#0E7490]"
-                    />
-                    Alerta cuando un bloque no se marque como tomado
-                  </label>
-                  <label className="flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={rWeekly}
-                      onChange={(e) => setRWeekly(e.target.checked)}
-                      className="w-4 h-4 accent-[#0E7490]"
-                    />
-                    Reporte semanal del comportamiento del paciente
-                  </label>
-                  <label className="flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={rRestock}
-                      onChange={(e) => setRRestock(e.target.checked)}
-                      className="w-4 h-4 accent-[#0E7490]"
-                    />
-                    Niveles criticos de stock en medicinas (&lt;= 7d)
-                  </label>
-                  <label className="flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={rChanges}
-                      onChange={(e) => setRChanges(e.target.checked)}
-                      className="w-4 h-4 accent-[#0E7490]"
-                    />
-                    Avisos cuando el paciente registre restock o cambios
-                  </label>
-                </>
-              )}
-            </div>
-          )}
+          <div className="p-3.5 rounded-[6px] border border-[#E2E8F0] bg-[#F8FAFC] space-y-2 text-[13px]">
+            <p className="font-semibold text-[#0F172A]">
+              Permisos y alertas habilitadas:
+            </p>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={rMed}
+                onChange={(e) => setRMed(e.target.checked)}
+                className="w-4 h-4 accent-[#0E7490]"
+              />
+              Recordatorios de bloques de toma
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={rEvent}
+                onChange={(e) => setREvent(e.target.checked)}
+                className="w-4 h-4 accent-[#0E7490]"
+              />
+              Recordatorios de citas (-7d, -3d, -1d, hoy)
+            </label>
+            {rRole !== "PATIENT" && (
+              <>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={rMissed}
+                    onChange={(e) => setRMissed(e.target.checked)}
+                    className="w-4 h-4 accent-[#0E7490]"
+                  />
+                  Alerta cuando un bloque no se marque como tomado
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={rWeekly}
+                    onChange={(e) => setRWeekly(e.target.checked)}
+                    className="w-4 h-4 accent-[#0E7490]"
+                  />
+                  Reporte semanal del comportamiento del paciente
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={rRestock}
+                    onChange={(e) => setRRestock(e.target.checked)}
+                    className="w-4 h-4 accent-[#0E7490]"
+                  />
+                  Niveles criticos de stock en medicinas (&lt;= 7d)
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={rTopic}
+                    onChange={(e) => setRTopic(e.target.checked)}
+                    className="w-4 h-4 accent-[#0E7490]"
+                  />
+                  Recordatorios de temas de seguimiento
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={rChanges}
+                    onChange={(e) => setRChanges(e.target.checked)}
+                    className="w-4 h-4 accent-[#0E7490]"
+                  />
+                  Avisos cuando el paciente registre restock o cambios
+                </label>
+              </>
+            )}
+          </div>
 
           <div className="flex items-center justify-end gap-2 pt-3 border-t border-[#E2E8F0]">
             <button

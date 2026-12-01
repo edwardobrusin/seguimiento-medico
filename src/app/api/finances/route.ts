@@ -4,12 +4,19 @@ import { getActorLabel, requireAdmin, requireSession } from "@/lib/auth/session"
 import { formatApiError } from "@/lib/api-error";
 import { FinancialPlannerService } from "@/lib/services/financial-planner.service";
 import { NO_STORE_HEADERS, safeRevalidateHome } from "@/lib/vercel-cache";
+import {
+  optionalNullableDateStr,
+  optionalNullableNumber,
+  optionalNullableString,
+  optionalNullableUuid,
+} from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
+export const revalidate = 0;
 export const preferredRegion = "iad1";
 
 const expenseFields = {
-  title: z.string().min(1).max(200),
+  title: z.string().trim().min(1).max(200),
   category: z.enum([
     "MEDICATION",
     "APPOINTMENT",
@@ -21,17 +28,17 @@ const expenseFields = {
     "OTHER",
   ]),
   status: z.enum(["PAID", "PLANNED", "CANCELLED"]).default("PAID"),
-  amount: z.number().min(0),
+  amount: z.coerce.number().min(0),
   expense_date: z.string().min(8),
-  quincena_label: z.string().max(40).nullable().optional(),
-  medication_id: z.string().uuid().nullable().optional(),
-  clinical_event_id: z.string().uuid().nullable().optional(),
-  packages_purchased: z.number().min(0).nullable().optional(),
-  units_added: z.number().min(0).nullable().optional(),
-  provider_or_pharmacy: z.string().max(150).nullable().optional(),
-  payment_method: z.string().max(60).nullable().optional(),
-  receipt_reference: z.string().max(120).nullable().optional(),
-  notes: z.string().nullable().optional(),
+  quincena_label: optionalNullableString(40),
+  medication_id: optionalNullableUuid(),
+  clinical_event_id: optionalNullableUuid(),
+  packages_purchased: optionalNullableNumber(z.number().min(0)),
+  units_added: optionalNullableNumber(z.number().min(0)),
+  provider_or_pharmacy: optionalNullableString(150),
+  payment_method: optionalNullableString(60),
+  receipt_reference: optionalNullableString(120),
+  notes: optionalNullableString(),
 };
 
 const financesActionSchema = z.discriminatedUnion("action", [
@@ -44,13 +51,13 @@ const financesActionSchema = z.discriminatedUnion("action", [
       "CUSTOM_DAYS",
       "CATORCENAL",
     ]),
-    payday_1: z.number().int().min(1).max(31).default(15),
-    payday_2: z.number().int().min(1).max(31).default(30),
-    biweekly_anchor_date: z.string().nullable().optional(),
-    quincenal_budget_cap: z.number().min(0).nullable().optional(),
-    monthly_budget_cap: z.number().min(0).nullable().optional(),
-    safety_buffer_days: z.number().int().min(1).max(60).default(7),
-    planning_horizon_quincenas: z.number().int().min(2).max(12).default(6),
+    payday_1: z.coerce.number().int().min(1).max(31).default(15),
+    payday_2: z.coerce.number().int().min(1).max(31).default(30),
+    biweekly_anchor_date: optionalNullableDateStr(),
+    quincenal_budget_cap: optionalNullableNumber(z.number().min(0)),
+    monthly_budget_cap: optionalNullableNumber(z.number().min(0)),
+    safety_buffer_days: z.coerce.number().int().min(1).max(60).default(7),
+    planning_horizon_quincenas: z.coerce.number().int().min(2).max(12).default(6),
     include_events_in_plan: z.boolean().default(true),
   }),
   z.object({
@@ -69,15 +76,15 @@ const financesActionSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("execute_planned_purchase"),
     medication_id: z.string().uuid(),
-    packages: z.number().positive().default(1),
-    units_override: z.number().positive().nullable().optional(),
-    package_price: z.number().min(0).nullable().optional(),
-    total_amount: z.number().min(0),
+    packages: z.coerce.number().positive().default(1),
+    units_override: optionalNullableNumber(z.number().positive()),
+    package_price: optionalNullableNumber(z.number().min(0)),
+    total_amount: z.coerce.number().min(0),
     purchase_date: z.string().optional(),
-    quincena_label: z.string().max(40).nullable().optional(),
-    provider_or_pharmacy: z.string().max(150).nullable().optional(),
-    payment_method: z.string().max(60).nullable().optional(),
-    notes: z.string().nullable().optional(),
+    quincena_label: optionalNullableString(40),
+    provider_or_pharmacy: optionalNullableString(150),
+    payment_method: optionalNullableString(60),
+    notes: optionalNullableString(),
   }),
 ]);
 

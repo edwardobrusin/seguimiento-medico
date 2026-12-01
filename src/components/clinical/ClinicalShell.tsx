@@ -85,16 +85,22 @@ export function ClinicalShell({
       setRefreshing(true);
       try {
         const res = await fetch(
-          `/api/command-center?date=${encodeURIComponent(targetDate)}`,
+          `/api/command-center?date=${encodeURIComponent(targetDate)}&_ts=${Date.now()}`,
           { cache: "no-store" }
         );
         if (res.status === 401) {
           router.refresh();
           return;
         }
-        if (!res.ok) throw new Error("Fallo al recargar estado clinico.");
-        const data = (await res.json()) as CommandCenterSnapshot;
-        setSnapshot(data);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(
+            typeof data?.error === "string"
+              ? data.error
+              : "Fallo al recargar estado clinico."
+          );
+        }
+        setSnapshot(data as CommandCenterSnapshot);
         setSyncError(null);
       } catch (err) {
         setSyncError(
@@ -114,37 +120,52 @@ export function ClinicalShell({
     return () => clearTimeout(t);
   }, [syncMessage]);
 
-  // Polling cada 60s (Paciente nunca llama a endpoints /api/telegram/*)
+  // Polling inteligente solo cuando la pestana esta visible (despacho automatico exclusivo via /api/cron/dispatch)
   useEffect(() => {
-    const interval = setInterval(async () => {
+    const refreshIfVisible = async () => {
+      if (document.visibilityState !== "visible") return;
       try {
-        if (isAdmin) {
-          await fetch("/api/telegram/dispatch", { method: "POST" });
-        }
         await refreshSnapshot();
       } catch {
         // Silencioso en segundo plano
       }
-    }, 60000);
-    return () => clearInterval(interval);
-  }, [isAdmin, refreshSnapshot]);
+    };
+
+    const interval = setInterval(refreshIfVisible, 60000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void refreshIfVisible();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [refreshSnapshot]);
 
   async function postJson<T = unknown>(url: string, body: unknown): Promise<T> {
     const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      cache: "no-store",
       body: JSON.stringify(body),
     });
+    const data = await res.json().catch(() => ({}));
     if (res.status === 401) {
       router.refresh();
-      throw new Error("Tu sesion expiro. Vuelve a iniciar sesion.");
+      throw new Error(
+        typeof data?.error === "string"
+          ? data.error
+          : "Tu sesion expiro. Vuelve a iniciar sesion."
+      );
     }
-    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(
         typeof data?.error === "string"
           ? data.error
-          : "No se pudo completar la operacion."
+          : `Error HTTP ${res.status} al completar la operacion.`
       );
     }
     return data as T;
@@ -799,6 +820,13 @@ export function ClinicalShell({
           full_name: payload.full_name,
           role: payload.role,
           telegram_chat_id: payload.telegram_chat_id,
+          receive_med_reminders: payload.receive_med_reminders,
+          receive_restock_alerts: payload.receive_restock_alerts,
+          receive_event_reminders: payload.receive_event_reminders,
+          receive_topic_reminders: payload.receive_topic_reminders,
+          receive_missed_block_alerts: payload.receive_missed_block_alerts,
+          receive_weekly_report: payload.receive_weekly_report,
+          receive_change_alerts: payload.receive_change_alerts,
         });
       } else {
         await postJson("/api/telegram/recipients", {
@@ -887,11 +915,24 @@ export function ClinicalShell({
 
   async function handleDispatchQueue() {
     return runMutation(async () => {
-      const res = await postJson<{ dispatched: number; mode: string }>(
-        "/api/telegram/dispatch",
-        {}
-      );
+      const res = await postJson<{
+        dispatched: number;
+        failed: number;
+        mode: string;
+        errors?: Array<{ id: string; title: string; error: string }>;
+      }>("/api/telegram/dispatch", {});
       await refreshSnapshot();
+      if (res.failed > 0 && res.dispatched === 0) {
+        setSyncError(
+          `Despacho (${res.mode}): 0 enviadas, ${res.failed} fallidas.${
+            res.errors?.[0]?.error ? ` ${res.errors[0].error}` : ""
+          }`
+        );
+      } else {
+        setSyncMessage(
+          `Despacho (${res.mode}): ${res.dispatched} enviadas, ${res.failed} fallidas.`
+        );
+      }
       return res;
     });
   }
@@ -999,6 +1040,22 @@ export function ClinicalShell({
       }>("/api/telegram/recipients", {
         action: "register_webhook",
         base_url: baseUrl,
+      })
+    );
+  }
+
+  async function handleGetWebhookInfo() {
+    return runMutation(() =>
+      postJson<{
+        configured: boolean;
+        ok: boolean;
+        url: string;
+        pending_update_count: number;
+        last_error_message: string | null;
+        last_error_date: number | null;
+        detail: string;
+      }>("/api/telegram/recipients", {
+        action: "get_webhook_info",
       })
     );
   }
@@ -1274,6 +1331,7 @@ export function ClinicalShell({
             onDispatchQueue={handleDispatchQueue}
             onSimulateWebhook={handleSimulateWebhook}
             onTestConnection={handleTestConnection}
+            onGetWebhookInfo={handleGetWebhookInfo}
             onRegisterVercelWebhook={handleRegisterVercelWebhook}
             onUpdateMonitoringSettings={handleUpdateMonitoringSettings}
             onSendWeeklyReportNow={handleSendWeeklyReportNow}
@@ -1288,7 +1346,7 @@ export function ClinicalShell({
           role={syncError ? "alert" : "status"}
           aria-live={syncError ? "assertive" : "polite"}
           className={cn(
-            "clinical-toast fixed bottom-4 right-4 z-50 max-w-md w-[calc(100vw-2rem)] sm:w-auto px-4 py-3 rounded-[6px] border shadow-lg flex items-center justify-between gap-3 text-[14px]",
+            "clinical-toast fixed bottom-4 right-4 z-[60] max-w-md w-[calc(100vw-2rem)] sm:w-auto px-4 py-3 rounded-[6px] border shadow-lg flex items-center justify-between gap-3 text-[14px]",
             syncError
               ? "bg-[#FEF2F2] border-[#F87171] text-[#991B1B]"
               : "bg-[#ECFDF5] border-[#6EE7B7] text-[#065F46]"

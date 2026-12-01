@@ -47,7 +47,7 @@ BEGIN
                 '[ALERTA DE RESTOCK CRITICO] ' || v_med_name,
                 'Inventario actual: ' || v_current_stock || ' (' || v_presentation || '). Cobertura estimada: ' || v_remaining_days || ' dias. Se requiere reabastecimiento inmediato.',
                 'ack_restock:' || NEW.medication_id,
-                'RESTOCK_' || NEW.medication_id || '_' || CURRENT_DATE
+                'RESTOCK_' || NEW.medication_id || '_' || (NOW() AT TIME ZONE 'America/Mexico_City')::date
             ) ON CONFLICT (idempotency_key) DO NOTHING;
         END IF;
     ELSIF v_should_refund THEN
@@ -85,9 +85,9 @@ BEGIN
         VALUES (
             p_source_type, p_source_id, '7_DAYS_BEFORE', p_target_datetime - INTERVAL '7 days',
             '[RECORDATORIO - 1 SEMANA ANTES] ' || p_title,
-            'Fecha programada: ' || TO_CHAR(p_target_datetime, 'YYYY-MM-DD HH24:MI') || '. ' || COALESCE(p_details, ''),
+            'Fecha programada: ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || COALESCE(p_details, ''),
             'ack_notif:' || p_source_id || ':7D',
-            p_source_type || '_' || p_source_id || '_7D_' || DATE(p_target_datetime)
+            p_source_type || '_' || p_source_id || '_7D_' || (p_target_datetime AT TIME ZONE 'America/Mexico_City')::date
         ) ON CONFLICT (idempotency_key) DO NOTHING;
     END IF;
 
@@ -97,9 +97,9 @@ BEGIN
         VALUES (
             p_source_type, p_source_id, '3_DAYS_BEFORE', p_target_datetime - INTERVAL '3 days',
             '[RECORDATORIO - 3 DIAS ANTES] ' || p_title,
-            'Fecha programada: ' || TO_CHAR(p_target_datetime, 'YYYY-MM-DD HH24:MI') || '. ' || COALESCE(p_details, ''),
+            'Fecha programada: ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || COALESCE(p_details, ''),
             'ack_notif:' || p_source_id || ':3D',
-            p_source_type || '_' || p_source_id || '_3D_' || DATE(p_target_datetime)
+            p_source_type || '_' || p_source_id || '_3D_' || (p_target_datetime AT TIME ZONE 'America/Mexico_City')::date
         ) ON CONFLICT (idempotency_key) DO NOTHING;
     END IF;
 
@@ -109,9 +109,9 @@ BEGIN
         VALUES (
             p_source_type, p_source_id, '1_DAY_BEFORE', p_target_datetime - INTERVAL '1 day',
             '[RECORDATORIO - 1 DIA ANTES] ' || p_title,
-            'Accion requerida para manana: ' || TO_CHAR(p_target_datetime, 'YYYY-MM-DD HH24:MI') || '. ' || COALESCE(p_details, ''),
+            'Accion requerida para manana: ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || COALESCE(p_details, ''),
             'ack_notif:' || p_source_id || ':1D',
-            p_source_type || '_' || p_source_id || '_1D_' || DATE(p_target_datetime)
+            p_source_type || '_' || p_source_id || '_1D_' || (p_target_datetime AT TIME ZONE 'America/Mexico_City')::date
         ) ON CONFLICT (idempotency_key) DO NOTHING;
     END IF;
 
@@ -120,9 +120,9 @@ BEGIN
     VALUES (
         p_source_type, p_source_id, 'DAY_OF', p_target_datetime,
         '[RECORDATORIO - HOY] ' || p_title,
-        'Programado para hoy: ' || TO_CHAR(p_target_datetime, 'YYYY-MM-DD HH24:MI') || '. ' || COALESCE(p_details, ''),
+        'Programado para hoy: ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || COALESCE(p_details, ''),
         'ack_notif:' || p_source_id || ':0D',
-        p_source_type || '_' || p_source_id || '_0D_' || DATE(p_target_datetime)
+        p_source_type || '_' || p_source_id || '_0D_' || (p_target_datetime AT TIME ZONE 'America/Mexico_City')::date
     ) ON CONFLICT (idempotency_key) DO NOTHING;
 END;
 $$ LANGUAGE plpgsql;

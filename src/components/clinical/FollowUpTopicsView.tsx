@@ -31,6 +31,7 @@ import {
   formatCurrencyMxn,
   formatDateTimeEs,
   getDaysUntil,
+  parseOptionalNumberInput,
   toLocalDateTimeInput,
 } from "@/lib/utils";
 import { CascadeTimeline } from "./CascadeTimeline";
@@ -103,13 +104,6 @@ const STATUS_OPTIONS: TaskStatus[] = [
   "COMPLETED",
 ];
 const NOTE_TYPES: NoteType[] = ["PROPOSAL", "CONTACT", "UPDATE", "QUOTE"];
-
-function parseOptionalNonNeg(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const n = Number(trimmed);
-  return Number.isFinite(n) && n >= 0 ? n : null;
-}
 
 function progressOptionsFor(current: number): number[] {
   const set = new Set<number>(PROGRESS_PRESETS);
@@ -225,7 +219,15 @@ export function FollowUpTopicsView({
       1,
       Math.min(3, Number.parseInt(topicPriority, 10) || 2)
     );
-    const budget = parseOptionalNonNeg(topicBudget);
+    const parsedBudget = parseOptionalNumberInput(topicBudget);
+    if (
+      !parsedBudget.valid ||
+      (parsedBudget.value !== null && parsedBudget.value < 0)
+    ) {
+      setTopicError("El presupuesto debe ser mayor o igual a 0 o dejarse vacio.");
+      return;
+    }
+    const budget = parsedBudget.value;
 
     setSavingTopic(true);
     try {
@@ -288,12 +290,20 @@ export function FollowUpTopicsView({
       setAnnError("Escribe el contenido de la anotacion.");
       return;
     }
+    const parsedCost = parseOptionalNumberInput(annCost);
+    if (
+      !parsedCost.valid ||
+      (parsedCost.value !== null && parsedCost.value < 0)
+    ) {
+      setAnnError("El costo cotizado debe ser mayor o igual a 0 o dejarse vacio.");
+      return;
+    }
     const payload = {
       author: annAuthor.trim(),
       note_type: annType,
       contact_name: annContactName.trim(),
       contact_phone: annContactPhone.trim(),
-      estimated_cost: parseOptionalNonNeg(annCost),
+      estimated_cost: parsedCost.value,
       content: annContent.trim(),
     };
     setSavingAnn(true);
@@ -342,6 +352,14 @@ export function FollowUpTopicsView({
       setCvError("Selecciona una fecha y hora validas.");
       return;
     }
+    const parsedCvCost = parseOptionalNumberInput(cvCost);
+    if (
+      !parsedCvCost.valid ||
+      (parsedCvCost.value !== null && parsedCvCost.value < 0)
+    ) {
+      setCvError("El costo estimado debe ser mayor o igual a 0 o dejarse vacio.");
+      return;
+    }
     setSavingCv(true);
     try {
       await onConvertToEvent({
@@ -351,7 +369,7 @@ export function FollowUpTopicsView({
         specialist_or_center: cvSpecialist.trim() || null,
         location_address: cvLocation.trim() || null,
         event_datetime: dt.toISOString(),
-        estimated_cost: parseOptionalNonNeg(cvCost),
+        estimated_cost: parsedCvCost.value,
         preparation_instructions: cvPrep.trim() || null,
         mark_topic_completed: cvMarkCompleted,
       });

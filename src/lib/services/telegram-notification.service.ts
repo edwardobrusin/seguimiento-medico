@@ -1134,6 +1134,7 @@ export class TelegramNotificationService {
     dispatched: number;
     failed: number;
     mode: "LIVE_TELEGRAM" | "SIMULATED_LOCAL";
+    errors: Array<{ id: string; title: string; error: string }>;
   }> {
     // Evaluar primero bloques no marcados como tomados y calendario de reporte semanal
     await this.evaluateMissedBlockAlerts().catch(() => {});
@@ -1158,7 +1159,7 @@ export class TelegramNotificationService {
       );
 
       if (queueRes.rows.length === 0) {
-        return { dispatched: 0, failed: 0, mode };
+        return { dispatched: 0, failed: 0, mode, errors: [] };
       }
 
       const recipientsRes = await tx.query<TelegramRecipientRow>(
@@ -1172,6 +1173,7 @@ export class TelegramNotificationService {
       let dispatched = 0;
       let failed = 0;
       let simOffset = 0;
+      const failureDetails: Array<{ id: string; title: string; error: string }> = [];
 
       for (const notif of queueRes.rows) {
         let htmlBody =
@@ -1246,16 +1248,19 @@ export class TelegramNotificationService {
         );
 
         if (targets.length === 0) {
+          const noTargetErr = `Sin destinatarios activos habilitados para ${notif.source_type}.`;
           await tx.query(
             `UPDATE notification_queue
              SET retry_count = retry_count + 1,
                  last_error = $2
              WHERE id = $1`,
-            [
-              notif.id,
-              `Sin destinatarios activos habilitados para ${notif.source_type}.`,
-            ]
+            [notif.id, noTargetErr]
           );
+          failureDetails.push({
+            id: notif.id,
+            title: notif.title,
+            error: noTargetErr,
+          });
           failed += 1;
           continue;
         }
@@ -1302,6 +1307,7 @@ export class TelegramNotificationService {
             notif.telegram_message_ids
           );
           const mergedRefs = mergeDeliveredMessageRefs(existingRefs, delivered);
+          const partialErr = errors.length > 0 ? errors.join(" | ") : null;
 
           await tx.query(
             `UPDATE notification_queue
@@ -1314,24 +1320,37 @@ export class TelegramNotificationService {
             [
               notif.id,
               JSON.stringify(mergedRefs),
-              errors.length > 0 ? errors.join(" | ") : null,
+              partialErr,
               updatedMessageText,
             ]
           );
+          if (partialErr) {
+            failureDetails.push({
+              id: notif.id,
+              title: notif.title,
+              error: `Envio parcial con errores: ${partialErr}`,
+            });
+          }
           dispatched += 1;
         } else {
+          const fullErr = errors.join(" | ") || "Fallo al enviar notificacion.";
           await tx.query(
             `UPDATE notification_queue
              SET retry_count = retry_count + 1,
                  last_error = $2
              WHERE id = $1`,
-            [notif.id, errors.join(" | ") || "Fallo al enviar notificacion."]
+            [notif.id, fullErr]
           );
+          failureDetails.push({
+            id: notif.id,
+            title: notif.title,
+            error: fullErr,
+          });
           failed += 1;
         }
       }
 
-      return { dispatched, failed, mode };
+      return { dispatched, failed, mode, errors: failureDetails };
     });
   }
 
@@ -1708,14 +1727,15 @@ export class TelegramNotificationService {
       const cq = update.callback_query;
       const data = (cq.data ?? "").trim();
       const fromId = String(cq.from.id);
-      const senderRec = await this.resolveRecipientByChat(fromId);
-      const isAdminSender = senderRec ? isAdminTelegramRole(senderRec.role) : false;
-      const actorDisplay = senderRec
-        ? `${senderRec.full_name} (${isAdminSender ? "Admin Telegram" : "Paciente Telegram"})`
-        : `telegram:${fromId}`;
-
-      const parts = data.split(":");
-      const prefix = parts[0] ?? "";
+      const chatIdStr =
+        cq.message?.chat?.id !== undefined
+          ? String(cq.message.chat.id)
+          : fromId;
+      const senderRec =
+        (await this.resolveRecipientByChat(fromId)) ??
+        (chatIdStr !== fromId
+          ? await this.resolveRecipientByChat(chatIdStr)
+          : null);
       const isSimulatedCallback = cq.id?.startsWith("sim_") ?? false;
 
       const answerSafe = async (text: string) => {
@@ -1729,6 +1749,25 @@ export class TelegramNotificationService {
           // No interrumpir confirmacion en DB
         }
       };
+
+      if (!senderRec) {
+        const restrictedHtml =
+          "<b>[ACCESO RESTRINGIDO]</b> Tu cuenta no esta autorizada en este sistema.";
+        await answerSafe("Tu cuenta no esta autorizada en este sistema.");
+        return {
+          ok: true,
+          action: "unauthorized_chat",
+          message:
+            "[ACCESO RESTRINGIDO] Chat ID no registrado o inactivo en telegram_recipients.",
+          statusHtml: restrictedHtml,
+        };
+      }
+
+      const isAdminSender = isAdminTelegramRole(senderRec.role);
+      const actorDisplay = `${senderRec.full_name} (${isAdminSender ? "Admin Telegram" : "Paciente Telegram"})`;
+
+      const parts = data.split(":");
+      const prefix = parts[0] ?? "";
 
       const editCurrentMessageSafe = async (
         text: string,
@@ -2252,15 +2291,32 @@ export class TelegramNotificationService {
         (fromId !== undefined
           ? await this.resolveRecipientByChat(String(fromId))
           : null);
-      const isAdminSender = senderRec
-        ? isAdminTelegramRole(senderRec.role)
-        : false;
-      const defaultKeyboard = isAdminSender
-        ? ADMIN_PERSISTENT_KEYBOARD
-        : PATIENT_PERSISTENT_KEYBOARD;
 
       const normalizedCmd =
         msgText.split(/\s+/)[0]?.split("@")[0]?.toLowerCase() ?? "";
+
+      if (!senderRec) {
+        const statusHtml =
+          normalizedCmd === "/start"
+            ? `<b>[ACCESO NO AUTORIZADO]</b>\nEste bot es privado. Tu ID de chat es: <code>${escapeHtml(String(chatId))}</code>.\nComparte este numero con el administrador para solicitar acceso.`
+            : "<b>[ACCESO RESTRINGIDO]</b> Tu cuenta no esta autorizada en este sistema.";
+
+        await sendTelegramMessageSafe(botToken, chatId, statusHtml);
+        return {
+          ok: true,
+          action: "unauthorized_chat",
+          message:
+            normalizedCmd === "/start"
+              ? `[ACCESO NO AUTORIZADO] ID de chat ${chatId} informado al remitente.`
+              : `[ACCESO RESTRINGIDO] Chat ID ${chatId} rechazado.`,
+          statusHtml,
+        };
+      }
+
+      const isAdminSender = isAdminTelegramRole(senderRec.role);
+      const defaultKeyboard = isAdminSender
+        ? ADMIN_PERSISTENT_KEYBOARD
+        : PATIENT_PERSISTENT_KEYBOARD;
 
       if (normalizedCmd === "/start" || normalizedCmd === "/menu") {
         const statusHtml = isAdminSender
@@ -2868,21 +2924,49 @@ export class TelegramNotificationService {
 
   static async updateRecipient(
     recipientId: string,
-    input: { full_name: string; role: string; telegram_chat_id: string },
+    input: {
+      full_name: string;
+      role: string;
+      telegram_chat_id: string;
+      receive_med_reminders?: boolean;
+      receive_restock_alerts?: boolean;
+      receive_event_reminders?: boolean;
+      receive_topic_reminders?: boolean;
+      receive_missed_block_alerts?: boolean;
+      receive_weekly_report?: boolean;
+      receive_change_alerts?: boolean;
+    },
     actor = "Consola Clinica Web"
   ): Promise<TelegramRecipient> {
+    const roleClean = input.role.trim();
+    const isAdmin = isAdminTelegramRole(roleClean);
     const res = await query<TelegramRecipientRow>(
       `UPDATE telegram_recipients
        SET full_name = $2,
            role = $3,
-           telegram_chat_id = $4
+           telegram_chat_id = $4,
+           receive_med_reminders = COALESCE($5, receive_med_reminders),
+           receive_restock_alerts = CASE WHEN $12 THEN COALESCE($6, receive_restock_alerts) ELSE FALSE END,
+           receive_event_reminders = COALESCE($7, receive_event_reminders),
+           receive_topic_reminders = CASE WHEN $12 THEN COALESCE($8, receive_topic_reminders) ELSE FALSE END,
+           receive_missed_block_alerts = CASE WHEN $12 THEN COALESCE($9, receive_missed_block_alerts) ELSE FALSE END,
+           receive_weekly_report = CASE WHEN $12 THEN COALESCE($10, receive_weekly_report) ELSE FALSE END,
+           receive_change_alerts = CASE WHEN $12 THEN COALESCE($11, receive_change_alerts) ELSE FALSE END
        WHERE id = $1::uuid
        RETURNING *`,
       [
         recipientId,
         input.full_name.trim(),
-        input.role.trim(),
+        roleClean,
         input.telegram_chat_id.trim(),
+        input.receive_med_reminders ?? null,
+        input.receive_restock_alerts ?? null,
+        input.receive_event_reminders ?? null,
+        input.receive_topic_reminders ?? null,
+        input.receive_missed_block_alerts ?? null,
+        input.receive_weekly_report ?? null,
+        input.receive_change_alerts ?? null,
+        isAdmin,
       ]
     );
     const updated = res.rows[0];
@@ -3055,6 +3139,68 @@ export class TelegramNotificationService {
           err instanceof Error
             ? err.message
             : "Error al verificar conexion con Telegram Bot API.",
+      };
+    }
+  }
+
+  static async getWebhookInfo(): Promise<{
+    configured: boolean;
+    ok: boolean;
+    url: string;
+    pending_update_count: number;
+    last_error_message: string | null;
+    last_error_date: number | null;
+    detail: string;
+  }> {
+    const token = getBotToken();
+    if (!token) {
+      return {
+        configured: false,
+        ok: false,
+        url: "",
+        pending_update_count: 0,
+        last_error_message: null,
+        last_error_date: null,
+        detail:
+          "TELEGRAM_BOT_TOKEN no configurado. Modo simulacion local activo.",
+      };
+    }
+
+    try {
+      const resp = await callTelegramApi<{
+        url?: string;
+        pending_update_count?: number;
+        last_error_message?: string;
+        last_error_date?: number;
+      }>(token, "getWebhookInfo");
+      const info = resp.result ?? {};
+      const url = info.url?.trim() ?? "";
+      return {
+        configured: true,
+        ok: true,
+        url,
+        pending_update_count: Number(info.pending_update_count ?? 0),
+        last_error_message: info.last_error_message ?? null,
+        last_error_date: info.last_error_date ?? null,
+        detail: url
+          ? "Estado real del webhook obtenido desde Telegram."
+          : "Bot conectado, pero sin URL de webhook registrada todavia.",
+      };
+    } catch (err) {
+      return {
+        configured: true,
+        ok: false,
+        url: "",
+        pending_update_count: 0,
+        last_error_message:
+          err instanceof Error
+            ? err.message
+            : "Error al consultar getWebhookInfo en Telegram.",
+        last_error_date: null,
+        detail:
+          err instanceof Error
+            ? err.message
+            : "Error al consultar getWebhookInfo en Telegram.",
       };
     }
   }

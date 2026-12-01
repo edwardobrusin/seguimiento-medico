@@ -5,6 +5,7 @@ import { TelegramNotificationService } from "@/lib/services/telegram-notificatio
 import { NO_STORE_HEADERS, safeRevalidateHome } from "@/lib/vercel-cache";
 
 export const dynamic = "force-dynamic";
+export const revalidate = 0;
 export const preferredRegion = "iad1";
 
 export async function POST() {
@@ -12,7 +13,7 @@ export async function POST() {
     await requireAdmin();
     const result =
       await TelegramNotificationService.dispatchQueuedNotifications();
-    if (result.dispatched > 0) {
+    if (result.dispatched > 0 || result.failed > 0) {
       safeRevalidateHome();
     }
     return NextResponse.json(

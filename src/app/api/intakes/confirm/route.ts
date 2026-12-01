@@ -4,8 +4,10 @@ import { getActorLabel, requireAdmin, requireSession } from "@/lib/auth/session"
 import { formatApiError } from "@/lib/api-error";
 import { DoseClusteringService } from "@/lib/services/dose-clustering.service";
 import { NO_STORE_HEADERS, safeRevalidateHome } from "@/lib/vercel-cache";
+import { optionalNullableNumber, optionalNullableString } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
+export const revalidate = 0;
 export const preferredRegion = "iad1";
 
 const intakeActionSchema = z.discriminatedUnion("action", [
@@ -29,12 +31,12 @@ const intakeActionSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("restock"),
     medication_id: z.string().uuid(),
-    quantity: z.number().positive(),
-    package_price: z.number().min(0).nullable().optional(),
-    units_per_package: z.number().positive().nullable().optional(),
-    expense_amount: z.number().min(0).nullable().optional(),
-    provider_or_pharmacy: z.string().max(150).nullable().optional(),
-    payment_method: z.string().max(60).nullable().optional(),
+    quantity: z.coerce.number().positive(),
+    package_price: optionalNullableNumber(z.number().min(0)),
+    units_per_package: optionalNullableNumber(z.number().positive()),
+    expense_amount: optionalNullableNumber(z.number().min(0)),
+    provider_or_pharmacy: optionalNullableString(150),
+    payment_method: optionalNullableString(60),
     log_expense: z.boolean().optional(),
   }),
 ]);

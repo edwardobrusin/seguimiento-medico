@@ -45,6 +45,7 @@ import {
   formatCurrencyMxn,
   formatShortTime,
   getLocalDateIso,
+  parseOptionalNumberInput,
 } from "@/lib/utils";
 import { ClinicalModal } from "./ClinicalModal";
 import { IconActionButton } from "./IconActionButton";
@@ -459,6 +460,9 @@ export function MedicationsInventoryView({
       ? medSlotTimes.slice(0, parsedFreqVal).map((t) => `${t}:00`.slice(0, 8))
       : [`${medStartTime}:00`.slice(0, 8)];
 
+    const parsedTolerance = Number.parseInt(medTolerance, 10);
+    const safeTolerance = Number.isFinite(parsedTolerance) ? parsedTolerance : 45;
+
     const payload: SaveMedicationPayload = {
       ...(editingMed ? { id: editingMed.id } : {}),
       name: trimmedName,
@@ -470,10 +474,7 @@ export function MedicationsInventoryView({
       current_stock: parsedStock,
       frequency_type: medFreqType,
       frequency_value: parsedFreqVal,
-      tolerance_window_mins: Math.max(
-        0,
-        Math.min(180, Number.parseInt(medTolerance || "45", 10) || 45)
-      ),
+      tolerance_window_mins: Math.max(0, Math.min(180, safeTolerance)),
       intake_rule: medRule,
       active_days: isDailyOrFixed ? normalizeActiveDays(medActiveDays) : null,
       schedule_start_date: isDailyOrFixed
@@ -536,9 +537,34 @@ export function MedicationsInventoryView({
       return;
     }
 
-    const unitsPkg = parseOptionalNumber(restockUnitsPkg);
-    const pkgPrice = parseOptionalNumber(restockPkgPrice);
-    const expenseAmt = parseOptionalNumber(restockExpenseAmount);
+    const unitsPkgParsed = parseOptionalNumberInput(restockUnitsPkg);
+    if (
+      !unitsPkgParsed.valid ||
+      (unitsPkgParsed.value !== null && unitsPkgParsed.value <= 0)
+    ) {
+      setRestockError("Las unidades por caja deben ser mayores a 0.");
+      return;
+    }
+    const pkgPriceParsed = parseOptionalNumberInput(restockPkgPrice);
+    if (
+      !pkgPriceParsed.valid ||
+      (pkgPriceParsed.value !== null && pkgPriceParsed.value < 0)
+    ) {
+      setRestockError("El precio por caja no puede ser negativo.");
+      return;
+    }
+    const expenseParsed = parseOptionalNumberInput(restockExpenseAmount);
+    if (
+      !expenseParsed.valid ||
+      (expenseParsed.value !== null && expenseParsed.value < 0)
+    ) {
+      setRestockError("El total pagado no puede ser negativo.");
+      return;
+    }
+
+    const unitsPkg = unitsPkgParsed.value;
+    const pkgPrice = pkgPriceParsed.value;
+    const expenseAmt = expenseParsed.value;
 
     setSavingRestock(true);
     try {

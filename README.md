@@ -51,8 +51,8 @@ Al inicializar la base de datos (`ensureDefaultAuthUsers`), se crean o sincroniz
 
 | Rol | Usuario por Defecto | Contrasena por Defecto | Variable de Entorno (Usuario / Contrasena) |
 | :--- | :--- | :--- | :--- |
-| **Administrador** | `admin` | `AdminClinico2026!` | `CLINICAL_ADMIN_USER` / `CLINICAL_ADMIN_PASSWORD` |
-| **Paciente** | `papa` | `Salud2026` | `CLINICAL_PATIENT_USER` / `CLINICAL_PATIENT_PASSWORD` |
+| **Administrador** | `admin` | `AdminClinico2026!` | `AUTH_ADMIN_USERNAME` / `AUTH_ADMIN_PASSWORD` |
+| **Paciente** | `papa` | `Salud2026` | `AUTH_PATIENT_USERNAME` / `AUTH_PATIENT_PASSWORD` |
 
 Las credenciales pueden actualizarse en cualquier momento desde la interfaz web entrando como Administrador en **Expediente -> Cuentas de Acceso al Sistema**.
 
@@ -173,12 +173,14 @@ DATABASE_URL=postgresql://user:password@ep-xyz-pooler.us-east-1.aws.neon.tech/ne
 TELEGRAM_BOT_TOKEN=123456789:ABCDEF...
 TELEGRAM_WEBHOOK_SECRET=secreto-webhook-telegram
 CRON_SECRET=secreto-bearer-cron
-SESSION_SECRET=secreto-hmac-sesiones-web
-CLINICAL_ADMIN_USER=admin
-CLINICAL_ADMIN_PASSWORD=AdminClinico2026!
-CLINICAL_PATIENT_USER=papa
-CLINICAL_PATIENT_PASSWORD=Salud2026
+AUTH_SESSION_SECRET=secreto-hmac-sesiones-web
+AUTH_ADMIN_USERNAME=admin
+AUTH_ADMIN_PASSWORD=AdminClinico2026!
+AUTH_PATIENT_USERNAME=papa
+AUTH_PATIENT_PASSWORD=Salud2026
 ```
+
+`AUTH_SESSION_SECRET` es **obligatoria en produccion (Vercel)** para firmar cookies HMAC-SHA256 (`clinical_session`).
 
 ### Compatibilidad con Vercel Hobby (`vercel.json`)
 
@@ -199,7 +201,7 @@ npm install
 # 2. Verificar tipos de TypeScript
 npx tsc --noEmit
 
-# 3. Ejecutar suite integral de pruebas (T1 - T9 sobre PGlite aislado)
+# 3. Ejecutar suite integral de pruebas (T1 - T10 sobre PGlite aislado)
 npm run verify
 
 # 4. Reiniciar y poblar la base de datos configurada (Neon o PGlite) con la linea base oficial

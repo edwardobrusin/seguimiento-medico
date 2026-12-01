@@ -4,38 +4,44 @@ import { getActorLabel, requireAdmin, requireSession } from "@/lib/auth/session"
 import { formatApiError } from "@/lib/api-error";
 import { PatientDossierService } from "@/lib/services/patient-dossier.service";
 import { NO_STORE_HEADERS, safeRevalidateHome } from "@/lib/vercel-cache";
+import {
+  optionalNullableDateStr,
+  optionalNullableNumber,
+  optionalNullableString,
+} from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
+export const revalidate = 0;
 export const preferredRegion = "iad1";
 
 const providerFields = {
-  name: z.string().min(1).max(150),
-  specialty: z.string().min(1).max(120),
-  clinic_or_center: z.string().max(180).nullable().optional(),
-  city: z.string().max(100).nullable().optional(),
-  phone: z.string().max(60).nullable().optional(),
-  consultation_fee: z.number().min(0).nullable().optional(),
-  address: z.string().nullable().optional(),
-  notes: z.string().nullable().optional(),
+  name: z.string().trim().min(1).max(150),
+  specialty: z.string().trim().min(1).max(120),
+  clinic_or_center: optionalNullableString(180),
+  city: optionalNullableString(100),
+  phone: optionalNullableString(60),
+  consultation_fee: optionalNullableNumber(z.number().min(0)),
+  address: optionalNullableString(),
+  notes: optionalNullableString(),
   is_active: z.boolean().default(true),
 };
 
 const dossierActionSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("update_profile"),
-    full_name: z.string().min(1).max(150),
-    birth_date: z.string().nullable().optional(),
-    blood_type: z.string().max(10).nullable().optional(),
-    weight_kg: z.number().positive().nullable().optional(),
-    height_cm: z.number().positive().nullable().optional(),
-    allergies: z.string().nullable().optional(),
-    chronic_conditions: z.string().nullable().optional(),
-    insurance_provider: z.string().max(150).nullable().optional(),
-    insurance_policy: z.string().max(120).nullable().optional(),
-    emergency_contact_name: z.string().max(150).nullable().optional(),
-    emergency_contact_phone: z.string().max(60).nullable().optional(),
-    emergency_contact_relation: z.string().max(80).nullable().optional(),
-    general_notes: z.string().nullable().optional(),
+    full_name: z.string().trim().min(1).max(150),
+    birth_date: optionalNullableDateStr(),
+    blood_type: optionalNullableString(10),
+    weight_kg: optionalNullableNumber(z.number().positive().max(500)),
+    height_cm: optionalNullableNumber(z.number().positive().max(300)),
+    allergies: optionalNullableString(),
+    chronic_conditions: optionalNullableString(),
+    insurance_provider: optionalNullableString(150),
+    insurance_policy: optionalNullableString(120),
+    emergency_contact_name: optionalNullableString(150),
+    emergency_contact_phone: optionalNullableString(60),
+    emergency_contact_relation: optionalNullableString(80),
+    general_notes: optionalNullableString(),
   }),
   z.object({
     action: z.literal("create_provider"),

@@ -34,6 +34,7 @@ import {
   formatCurrencyMxn,
   formatDateOnlyEs,
   getLocalDateIso,
+  parseOptionalNumberInput,
 } from "@/lib/utils";
 import { ClinicalModal } from "./ClinicalModal";
 import { IconActionButton } from "./IconActionButton";
@@ -101,13 +102,6 @@ const PAY_TYPES: PayScheduleType[] = [
   "CUSTOM_DAYS",
   "CATORCENAL",
 ];
-
-function parseOptionalNonNeg(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const n = Number(trimmed);
-  return Number.isFinite(n) && n >= 0 ? n : null;
-}
 
 export function FinancialPlannerView({
   snapshot,
@@ -228,6 +222,16 @@ export function FinancialPlannerView({
       setSettingsError("El horizonte debe estar entre 2 y 12 quincenas.");
       return;
     }
+    const qCap = parseOptionalNumberInput(sQCap);
+    if (!qCap.valid || (qCap.value !== null && qCap.value < 0)) {
+      setSettingsError("El tope por quincena debe ser mayor o igual a 0 o dejarse vacio.");
+      return;
+    }
+    const mCap = parseOptionalNumberInput(sMCap);
+    if (!mCap.valid || (mCap.value !== null && mCap.value < 0)) {
+      setSettingsError("El tope mensual debe ser mayor o igual a 0 o dejarse vacio.");
+      return;
+    }
     setSavingSettings(true);
     try {
       await onUpdateSettings({
@@ -236,8 +240,8 @@ export function FinancialPlannerView({
         payday_1: p1,
         payday_2: p2,
         biweekly_anchor_date: sAnchor || null,
-        quincenal_budget_cap: parseOptionalNonNeg(sQCap),
-        monthly_budget_cap: parseOptionalNonNeg(sMCap),
+        quincenal_budget_cap: qCap.value,
+        monthly_budget_cap: mCap.value,
         safety_buffer_days: buffer,
         planning_horizon_quincenas: horizon,
         include_events_in_plan: sIncludeEvents,
@@ -293,11 +297,12 @@ export function FinancialPlannerView({
       setExpenseError("Ingresa el concepto del gasto.");
       return;
     }
-    const amount = parseOptionalNonNeg(eAmount);
-    if (amount === null) {
+    const parsedAmount = parseOptionalNumberInput(eAmount);
+    if (!parsedAmount.valid || parsedAmount.value === null || parsedAmount.value < 0) {
       setExpenseError("Ingresa un monto valido mayor o igual a 0.");
       return;
     }
+    const amount = parsedAmount.value;
     if (!/^\d{4}-\d{2}-\d{2}$/.test(eDate)) {
       setExpenseError("Selecciona una fecha valida.");
       return;
@@ -353,17 +358,23 @@ export function FinancialPlannerView({
       setPurchaseError("El numero de cajas debe ser mayor a 0.");
       return;
     }
-    const total = parseOptionalNonNeg(pTotal);
-    if (total === null) {
-      setPurchaseError("Ingresa el total pagado.");
+    const parsedTotal = parseOptionalNumberInput(pTotal);
+    if (!parsedTotal.valid || parsedTotal.value === null || parsedTotal.value < 0) {
+      setPurchaseError("Ingresa el total pagado (mayor o igual a 0).");
       return;
     }
+    const parsedPrice = parseOptionalNumberInput(pPrice);
+    if (!parsedPrice.valid || (parsedPrice.value !== null && parsedPrice.value < 0)) {
+      setPurchaseError("El precio por caja debe ser mayor o igual a 0 o dejarse vacio.");
+      return;
+    }
+    const total = parsedTotal.value;
     setSavingPurchase(true);
     try {
       await onExecutePlannedPurchase({
         medication_id: purchaseItem.item.medication_id,
         packages: pkgs,
-        package_price: parseOptionalNonNeg(pPrice),
+        package_price: parsedPrice.value,
         total_amount: total,
         purchase_date: pDate,
         quincena_label: purchaseItem.bucket.label,

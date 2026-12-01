@@ -4,24 +4,30 @@ import { getActorLabel, requireAdmin, requireSession } from "@/lib/auth/session"
 import { formatApiError } from "@/lib/api-error";
 import { ClinicalEventsService } from "@/lib/services/clinical-events.service";
 import { NO_STORE_HEADERS, safeRevalidateHome } from "@/lib/vercel-cache";
+import {
+  optionalNullableNumber,
+  optionalNullableString,
+  optionalNullableUuid,
+} from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
+export const revalidate = 0;
 export const preferredRegion = "iad1";
 
 const eventFields = {
-  title: z.string().min(1).max(200),
+  title: z.string().trim().min(1).max(200),
   category: z.enum(["APPOINTMENT", "INJECTION", "LAB_TEST", "PROCEDURE", "OTHER"]),
-  specialist_or_center: z.string().nullable().optional(),
-  location_address: z.string().nullable().optional(),
+  specialist_or_center: optionalNullableString(150),
+  location_address: optionalNullableString(),
   event_datetime: z.string().min(1),
   is_recurring: z.boolean().default(false),
-  recurrence_interval_days: z.number().int().positive().nullable().optional(),
-  medication_id: z.string().uuid().nullable().optional(),
-  preparation_instructions: z.string().nullable().optional(),
-  estimated_cost: z.number().min(0).nullable().optional(),
-  periodicity_label: z.string().max(80).nullable().optional(),
+  recurrence_interval_days: optionalNullableNumber(z.number().int().positive()),
+  medication_id: optionalNullableUuid(),
+  preparation_instructions: optionalNullableString(),
+  estimated_cost: optionalNullableNumber(z.number().min(0)),
+  periodicity_label: optionalNullableString(80),
   date_is_estimated: z.boolean().default(false),
-  notes: z.string().nullable().optional(),
+  notes: optionalNullableString(),
 };
 
 const eventActionSchema = z.discriminatedUnion("action", [
@@ -32,15 +38,15 @@ const eventActionSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("update"),
     event_id: z.string().uuid(),
-    actual_cost: z.number().min(0).nullable().optional(),
+    actual_cost: optionalNullableNumber(z.number().min(0)),
     ...eventFields,
   }),
   z.object({
     action: z.literal("complete"),
     event_id: z.string().uuid(),
     recorded_by: z.string().min(1).max(100).optional(),
-    actual_cost: z.number().min(0).nullable().optional(),
-    notes: z.string().nullable().optional(),
+    actual_cost: optionalNullableNumber(z.number().min(0)),
+    notes: optionalNullableString(),
     log_expense: z.boolean().default(false),
   }),
   z.object({

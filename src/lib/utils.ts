@@ -128,3 +128,17 @@ export function getDaysUntil(isoStr: string): number {
   const now = Date.now();
   return Math.ceil((target - now) / (1000 * 60 * 60 * 24));
 }
+
+export function parseOptionalNumberInput(
+  raw: string
+): { valid: true; value: number | null } | { valid: false; value: null } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { valid: true, value: null };
+  }
+  const n = Number(trimmed);
+  if (!Number.isFinite(n)) {
+    return { valid: false, value: null };
+  }
+  return { valid: true, value: n };
+}

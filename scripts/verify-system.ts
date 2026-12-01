@@ -1,14 +1,17 @@
 process.env.FORCE_PGLITE = "1";
 
-import { query, withTransaction } from "../src/lib/db/client";
+import { closeDbForTests, getDbMode, query, withTransaction } from "../src/lib/db/client";
 import { seedClinicalDatabaseIfEmpty } from "../src/lib/db/seed";
 import { createSessionToken, verifySessionToken } from "../src/lib/auth/session";
+import { optionalNullableNumber } from "../src/lib/validation";
+import { z } from "zod";
 import {
   calculateEffectiveDailyRate,
   formatActiveDaysLabel,
   isDateActiveForMedication,
 } from "../src/lib/periodicity";
 import { AuthService } from "../src/lib/services/auth.service";
+import { ClinicalEventsService } from "../src/lib/services/clinical-events.service";
 import { getCommandCenterSnapshot } from "../src/lib/services/command-center.service";
 import { DoseClusteringService } from "../src/lib/services/dose-clustering.service";
 import { FinancialPlannerService } from "../src/lib/services/financial-planner.service";
@@ -133,11 +136,18 @@ async function runVerification() {
     "Inyeccion Fluanxol debe estar marcada como fecha oficial (date_is_estimated = false)"
   );
   assert(
-    fluanxolEvent.cascade_alerts.length === 4,
-    `Inyeccion Fluanxol debe tener 4 alertas en cascada (-7d, -3d, -1d, 0d), obtuvo ${fluanxolEvent.cascade_alerts.length}`
+    fluanxolEvent.cascade_alerts.some((a) => a.stage === "DAY_OF"),
+    "Inyeccion Fluanxol debe incluir al menos la alerta DAY_OF"
+  );
+  const futureEvent = adminSnap.upcoming_events.find(
+    (e) => new Date(e.event_datetime).getTime() - Date.now() > 8 * 86400000
+  );
+  assert(
+    futureEvent && futureEvent.cascade_alerts.length === 4,
+    `Todo evento a >8 dias debe tener 4 alertas en cascada (-7d, -3d, -1d, 0d); obtuvo ${futureEvent?.cascade_alerts.length ?? 0}`
   );
   console.log(
-    "  OK: Valproato (08/15/21h), Leflunomida (Lu-Vi, 0.7143/d, 126d) y Fluanxol (2026-11-27 Oficial)."
+    "  OK: Valproato (08/15/21h), Leflunomida (Lu-Vi, 0.7143/d, 126d), Fluanxol (2026-11-27 Oficial) y cascada -7d/-3d/-1d/0d."
   );
 
   // T3: Periodicidad por dia de la semana en generacion de tomas
@@ -232,8 +242,9 @@ async function runVerification() {
       patientSnap.recent_audit_logs.length === 0 &&
       patientSnap.archived_medications.length === 0 &&
       patientSnap.auth_users.length === 0 &&
-      patientSnap.alert_monitoring_settings === null,
-    "Paciente NO debe recibir versiones, auditoria, archivados, cuentas ni monitoreo"
+      patientSnap.alert_monitoring_settings === null &&
+      patientSnap.systemDiagnostics === null,
+    "Paciente NO debe recibir versiones, auditoria, archivados, cuentas, monitoreo ni systemDiagnostics"
   );
   assert(
     patientSnap.today_clusters.every((c) => c.telegram_notification === null),
@@ -242,8 +253,10 @@ async function runVerification() {
   assert(
     adminSnap.telegram_recipients.length >= 3 &&
       adminSnap.auth_users.length === 2 &&
-      adminSnap.alert_monitoring_settings !== null,
-    "Administrador SI debe recibir destinatarios de Telegram, cuentas y monitoreo"
+      adminSnap.alert_monitoring_settings !== null &&
+      adminSnap.systemDiagnostics !== null &&
+      adminSnap.systemDiagnostics.dbEngine === "PGLITE_LOCAL",
+    "Administrador SI debe recibir destinatarios de Telegram, cuentas, monitoreo y systemDiagnostics"
   );
   console.log(
     "  OK: Snapshot del paciente 100% libre de referencias a Telegram, versiones y admin."
@@ -565,7 +578,597 @@ async function runVerification() {
     "  OK: Bot separado por rol, alerta de bloque no tomado y reporte semanal verificados."
   );
 
-  console.log("\n=== TODAS LAS PRUEBAS (T1 - T9) PASARON EXITOSAMENTE ===");
+  // T10: Fase 3A - Whitelist estricto de Telegram, edicion de 7 permisos y alerta proactiva de ajuste
+  console.log(
+    "\n[T10] Verificando whitelist estricto en Telegram, edicion de 7 permisos y alerta de ajuste <= 7 dias..."
+  );
+
+  // 10a. Chat ID desconocido en /start, /tomas y callback_query
+  const unknownStart = await TelegramNotificationService.handleWebhookUpdate(
+    {
+      update_id: 90101,
+      message: {
+        message_id: 10,
+        chat: { id: 999888777 },
+        text: "/start",
+      },
+    },
+    null,
+    { skipSecretCheck: true }
+  );
+  assert(
+    (unknownStart.statusHtml ?? "").includes("[ACCESO NO AUTORIZADO]") &&
+      (unknownStart.statusHtml ?? "").includes("999888777"),
+    "Chat ID desconocido en /start debe recibir [ACCESO NO AUTORIZADO] y mostrar su ID"
+  );
+
+  const unknownTomas = await TelegramNotificationService.handleWebhookUpdate(
+    {
+      update_id: 90102,
+      message: {
+        message_id: 11,
+        chat: { id: 999888777 },
+        text: "/tomas",
+      },
+    },
+    null,
+    { skipSecretCheck: true }
+  );
+  assert(
+    (unknownTomas.statusHtml ?? "").includes("[ACCESO RESTRINGIDO]") &&
+      unknownTomas.action === "unauthorized_chat",
+    "Chat ID desconocido en /tomas debe recibir [ACCESO RESTRINGIDO] sin exponer datos"
+  );
+
+  const unknownCallback = await TelegramNotificationService.handleWebhookUpdate(
+    {
+      update_id: 90103,
+      callback_query: {
+        id: "sim_cb_unknown",
+        from: { id: 999888777 },
+        message: {
+          message_id: 12,
+          chat: { id: 999888777 },
+        },
+        data: `restock_add:${valproato.id}:30`,
+      },
+    },
+    null,
+    { skipSecretCheck: true }
+  );
+  assert(
+    (unknownCallback.statusHtml ?? "").includes("[ACCESO RESTRINGIDO]") &&
+      unknownCallback.action === "unauthorized_chat",
+    "Chat ID desconocido en callback_query debe recibir [ACCESO RESTRINGIDO]"
+  );
+
+  // 10b. Edicion de destinatario persiste sus 7 permisos
+  const adminRecipient = adminSnap.telegram_recipients.find(
+    (r) => r.telegram_chat_id === "100100002"
+  );
+  assert(adminRecipient, "Debe existir destinatario 100100002");
+  const updatedRec = await TelegramNotificationService.updateRecipient(
+    adminRecipient.id,
+    {
+      full_name: "Cuidador Admin Editado",
+      role: "ADMIN",
+      telegram_chat_id: "100100002",
+      receive_med_reminders: true,
+      receive_restock_alerts: false,
+      receive_event_reminders: false,
+      receive_topic_reminders: true,
+      receive_missed_block_alerts: false,
+      receive_weekly_report: true,
+      receive_change_alerts: false,
+    },
+    "Test Runner"
+  );
+  assert(
+    updatedRec.receive_med_reminders === true &&
+      updatedRec.receive_restock_alerts === false &&
+      updatedRec.receive_event_reminders === false &&
+      updatedRec.receive_topic_reminders === true &&
+      updatedRec.receive_missed_block_alerts === false &&
+      updatedRec.receive_weekly_report === true &&
+      updatedRec.receive_change_alerts === false,
+    "updateRecipient debe persistir los 7 booleanos de permisos"
+  );
+
+  // 10c. adjustMedicationStock a <= 7 dias encola RESTOCK_ALERT de forma proactiva
+  await query(
+    `DELETE FROM notification_queue WHERE source_type = 'RESTOCK_ALERT' AND source_id = $1::uuid`,
+    [leflu.id]
+  );
+  await DoseClusteringService.adjustMedicationStock(
+    leflu.id,
+    4, // ~5.6 dias a tasa 0.7143/d -> <= 7 dias
+    "Conteo critico de prueba",
+    { role: "ADMIN", actor: "Test Runner" }
+  );
+  const lowAlertRes = await query<{ id: string }>(
+    `SELECT id FROM notification_queue
+     WHERE source_type = 'RESTOCK_ALERT'
+       AND source_id = $1::uuid
+     LIMIT 1`,
+    [leflu.id]
+  );
+  assert(
+    lowAlertRes.rows.length === 1,
+    "adjustMedicationStock con cobertura <= 7 dias debe encolar RESTOCK_ALERT proactivamente"
+  );
+
+  // 10d. Verificar que fn_schedule_cascading_alerts formatea en hrs CDMX
+  const cdmxAlertRes = await query<{ message: string }>(
+    `SELECT message FROM notification_queue
+     WHERE source_type = 'CLINICAL_EVENT'
+       AND message LIKE '%hrs CDMX%'
+     LIMIT 1`
+  );
+  assert(
+    cdmxAlertRes.rows.length >= 1,
+    "fn_schedule_cascading_alerts debe formatear alertas en horario America/Mexico_City (hrs CDMX)"
+  );
+  console.log(
+    "  OK: Whitelist estricto, actualizacion de 7 permisos, RESTOCK_ALERT proactivo y zona horaria CDMX verificados."
+  );
+
+  // T11: Fase 3B-QA - Persistencia Round-Trip en los 6 modulos operativos + Guard de Produccion + Cambio de Rol Telegram
+  console.log(
+    "\n[T11] Verificando round-trip de persistencia en los 6 modulos, guard de produccion y cambio de rol con un solo chat_id..."
+  );
+
+  // 11a. Guard de produccion en client.ts (bloquea fallback silencioso a PGlite)
+  const prevVercel = process.env.VERCEL;
+  const prevDbUrl = process.env.DATABASE_URL;
+  process.env.VERCEL = "1";
+  delete process.env.DATABASE_URL;
+  let guardThrew = false;
+  try {
+    getDbMode();
+  } catch (err) {
+    guardThrew =
+      err instanceof Error &&
+      err.message.includes("CONFIG_ERROR: DATABASE_URL no esta configurada en produccion");
+  } finally {
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+    if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = prevDbUrl;
+  }
+  assert(
+    guardThrew,
+    "getDbMode() en Vercel sin DATABASE_URL debe lanzar CONFIG_ERROR y bloquear PGlite"
+  );
+
+  // 11b. Validacion de strings vacios "" -> null en Zod
+  const numSchema = optionalNullableNumber(z.number().min(0));
+  assert(numSchema.parse("") === null, 'String vacio "" debe convertirse a null');
+  assert(numSchema.parse("  ") === null, 'String espacios debe convertirse a null');
+  assert(numSchema.parse("42.5") === 42.5, 'String numerico "42.5" debe convertirse a 42.5');
+  assert(numSchema.parse(null) === null, "null debe mantenerse null");
+
+  // 11c. Modulo 1: Medicamentos (Create -> Update -> Re-read Snapshot)
+  const rtMedCreated = await DoseClusteringService.createOrUpdateMedication(
+    {
+      name: "RoundTrip Pregabalina 75mg",
+      active_ingredient: "Pregabalina",
+      presentation: "Capsulas",
+      units_per_package: 28,
+      package_price: 540.5,
+      dose_amount: 1,
+      current_stock: 20,
+      frequency_type: "DAILY_SLOTS",
+      frequency_value: 2,
+      tolerance_window_mins: 0,
+      intake_rule: "NONE",
+      active_days: [1, 3, 5],
+      preferred_pharmacy: "Farmacia del Ahorro",
+      purchase_priority: 1,
+      safety_buffer_days: 5,
+      clinical_notes: "Nota inicial T11",
+      ideal_times: ["08:00:00", "21:00:00"],
+    },
+    { role: "ADMIN", actor: "T11 Verifier" }
+  );
+  const rtMedUpdated = await DoseClusteringService.createOrUpdateMedication(
+    {
+      id: rtMedCreated.id,
+      name: "RoundTrip Pregabalina 150mg",
+      active_ingredient: "Pregabalina",
+      presentation: "Capsulas",
+      units_per_package: null,
+      package_price: null,
+      dose_amount: 1.5,
+      current_stock: 30,
+      frequency_type: "DAILY_SLOTS",
+      frequency_value: 2,
+      tolerance_window_mins: 30,
+      intake_rule: "WITH_FOOD",
+      active_days: [1, 2, 3, 4, 5],
+      preferred_pharmacy: "Farmacia Guadalajara",
+      purchase_priority: 2,
+      safety_buffer_days: 7,
+      clinical_notes: "Nota actualizada T11",
+      ideal_times: ["08:00:00", "21:00:00"],
+    },
+    { role: "ADMIN", actor: "T11 Verifier" }
+  );
+  assert(rtMedUpdated.units_per_package === null && rtMedUpdated.package_price === null, "Campos opcionales nulos deben persistir");
+
+  // 11d. Modulo 2: Tomas / Restock / Ajuste (Generate -> Confirm -> Revert -> Restock -> Adjust)
+  await DoseClusteringService.generateDailyIntakeLogsAndAlerts("2026-11-20"); // Viernes (dia 5 activo)
+  const snapM2Before = await getCommandCenterSnapshot("2026-11-20", "ADMIN");
+  const rtMedRead1 = snapM2Before.medications.find((m) => m.id === rtMedCreated.id);
+  assert(
+    rtMedRead1 &&
+      rtMedRead1.name === "RoundTrip Pregabalina 150mg" &&
+      rtMedRead1.dose_amount === 1.5 &&
+      rtMedRead1.current_stock === 30 &&
+      rtMedRead1.preferred_pharmacy === "Farmacia Guadalajara" &&
+      rtMedRead1.clinical_notes === "Nota actualizada T11",
+    "Modulo 1 (Medicamentos): todos los campos actualizados deben persistir en snapshot"
+  );
+  const rtIntakeItem = snapM2Before.today_clusters
+    .flatMap((c) => c.items)
+    .find((i) => i.medication_id === rtMedCreated.id);
+  assert(rtIntakeItem, "Modulo 2: debe generar toma para dia activo 2026-11-20");
+  await DoseClusteringService.confirmSingleIntakeLog(
+    rtIntakeItem.intake_log_id,
+    "TAKEN",
+    "T11 Verifier",
+    "Observacion persistida T11"
+  );
+  const snapM2Taken = await getCommandCenterSnapshot("2026-11-20", "ADMIN");
+  const rtIntakeAfterTaken = snapM2Taken.today_clusters
+    .flatMap((c) => c.items)
+    .find((i) => i.intake_log_id === rtIntakeItem.intake_log_id);
+  assert(
+    rtIntakeAfterTaken?.status === "TAKEN" &&
+      rtIntakeAfterTaken.observations === "Observacion persistida T11" &&
+      rtIntakeAfterTaken.current_stock === 28.5,
+    "Modulo 2: toma TAKEN, observacion y descuento de stock deben persistir"
+  );
+  await DoseClusteringService.restockMedication(
+    rtMedCreated.id,
+    10,
+    "T11 Verifier",
+    {
+      origin: "WEB",
+      role: "ADMIN",
+      expense_amount: 320,
+      log_expense: true,
+      provider_or_pharmacy: "Farmacia Guadalajara",
+      payment_method: "Efectivo",
+    }
+  );
+  await DoseClusteringService.adjustMedicationStock(
+    rtMedCreated.id,
+    40,
+    "Conteo T11",
+    { role: "ADMIN", actor: "T11 Verifier" }
+  );
+
+  // 11e. Modulo 3: Eventos Clinicos (Create -> Update -> Re-read Snapshot)
+  const rtEvent = await ClinicalEventsService.createClinicalEvent(
+    {
+      title: "RoundTrip Resonancia Magnetica",
+      category: "LAB_TEST",
+      specialist_or_center: "Centro Diagnostico Norte",
+      location_address: "Av. Reforma 100",
+      event_datetime: "2026-12-20T16:00:00.000Z",
+      is_recurring: true,
+      recurrence_interval_days: 30,
+      medication_id: rtMedCreated.id,
+      preparation_instructions: "Ayuno 6 horas",
+      estimated_cost: 2800,
+      periodicity_label: "Mensual",
+      date_is_estimated: true,
+      notes: "Nota inicial evento",
+    },
+    "T11 Verifier"
+  );
+  await ClinicalEventsService.updateClinicalEvent(
+    rtEvent.id,
+    {
+      title: "RoundTrip Resonancia Confirmada",
+      category: "PROCEDURE",
+      specialist_or_center: "Hospital Angeles",
+      location_address: "Av. Reforma 200",
+      event_datetime: "2026-12-22T17:30:00.000Z",
+      is_recurring: false,
+      recurrence_interval_days: null,
+      medication_id: rtMedCreated.id,
+      preparation_instructions: "Sin objetos metalicos",
+      estimated_cost: 3100,
+      actual_cost: 3050,
+      periodicity_label: null,
+      date_is_estimated: false,
+      notes: "Cita confirmada T11",
+    },
+    "T11 Verifier"
+  );
+
+  // 11f. Modulo 4: Temas de Seguimiento + Anotaciones (Create -> Update -> Re-read Snapshot)
+  const rtTopic = await FollowUpTopicsService.createFollowUpTopic(
+    {
+      title: "RoundTrip Tramite Seguro",
+      description: "Descripcion inicial",
+      priority: 1,
+      deadline_at: "2026-12-25T18:00:00.000Z",
+      estimated_budget: 4500,
+    },
+    "T11 Verifier"
+  );
+  await FollowUpTopicsService.updateFollowUpTopic(
+    rtTopic.id,
+    {
+      title: "RoundTrip Tramite Seguro Actualizado",
+      status: "IN_PROGRESS",
+      priority: 2,
+      progress_percentage: 60,
+      description: "Avance al 60%",
+      estimated_budget: 4200,
+    },
+    "T11 Verifier"
+  );
+  const rtAnn = await FollowUpTopicsService.addTopicAnnotation(
+    {
+      topic_id: rtTopic.id,
+      author: "Familiar",
+      note_type: "QUOTE",
+      contact_name: "Lic. Perez",
+      contact_phone: "5512345678",
+      estimated_cost: 4100,
+      content: "Cotizacion inicial T11",
+    },
+    "T11 Verifier"
+  );
+  await FollowUpTopicsService.updateTopicAnnotation(
+    rtAnn.id,
+    {
+      author: "Familiar Admin",
+      note_type: "CONTACT",
+      contact_name: "Lic. Perez G.",
+      contact_phone: "5587654321",
+      estimated_cost: 4050,
+      content: "Cotizacion actualizada T11",
+    },
+    "T11 Verifier"
+  );
+
+  // 11g. Modulo 5: Gastos Financieros (Update settings -> Create expense -> Update expense)
+  await FinancialPlannerService.updateFinancialSettings(
+    {
+      currency: "MXN",
+      pay_schedule_type: "QUINCENAL_15_30",
+      payday_1: 15,
+      payday_2: 30,
+      biweekly_anchor_date: null,
+      quincenal_budget_cap: 6500,
+      monthly_budget_cap: 13000,
+      safety_buffer_days: 7,
+      planning_horizon_quincenas: 6,
+      include_events_in_plan: true,
+    },
+    "T11 Verifier"
+  );
+  const rtExpense = await FinancialPlannerService.createExpense(
+    {
+      title: "RoundTrip Estudio Sangre",
+      category: "LAB_TEST",
+      status: "PLANNED",
+      amount: 950,
+      expense_date: "2026-11-20",
+      provider_or_pharmacy: "Chopo",
+      payment_method: "Tarjeta",
+      notes: "Pendiente factura",
+    },
+    "T11 Verifier"
+  );
+  await FinancialPlannerService.updateExpense(
+    rtExpense.id,
+    {
+      title: "RoundTrip Estudio Sangre Pagado",
+      category: "LAB_TEST",
+      status: "PAID",
+      amount: 980.5,
+      expense_date: "2026-11-20",
+      provider_or_pharmacy: "Laboratorio Polanco",
+      payment_method: "Transferencia",
+      notes: "Factura recibida T11",
+    },
+    "T11 Verifier"
+  );
+
+  // 11h. Modulo 6: Expediente y Proveedores (Update profile -> Create provider -> Update provider)
+  await PatientDossierService.updatePatientProfile(
+    {
+      full_name: "Paciente RoundTrip T11",
+      birth_date: "1955-04-12",
+      blood_type: "O+",
+      weight_kg: 74.5,
+      height_cm: 172.5,
+      allergies: "Penicilina",
+      chronic_conditions: "Hipertension controlada",
+      insurance_provider: "GNP Seguros",
+      insurance_policy: "POL-998877",
+      emergency_contact_name: "Hijo Responsable",
+      emergency_contact_phone: "5511223344",
+      emergency_contact_relation: "Hijo",
+      general_notes: "Expediente verificado T11",
+    },
+    "T11 Verifier"
+  );
+  const rtProvider = await PatientDossierService.createCareProvider(
+    {
+      name: "Dra. Sofia Mendez",
+      specialty: "Neurologia",
+      clinic_or_center: "Medica Sur",
+      city: "CDMX",
+      phone: "5599887766",
+      consultation_fee: 1800,
+      address: "Puente de Piedra 150",
+      notes: "Cita inicial",
+      is_active: true,
+    },
+    "T11 Verifier"
+  );
+  await PatientDossierService.updateCareProvider(
+    rtProvider.id,
+    {
+      name: "Dra. Sofia Mendez R.",
+      specialty: "Neurologia Clinica",
+      clinic_or_center: "Hospital ABC",
+      city: "CDMX",
+      phone: "5544332211",
+      consultation_fee: 2000,
+      address: "Sur 136 #116",
+      notes: "Consultorio actualizado T11",
+      is_active: true,
+    },
+    "T11 Verifier"
+  );
+
+  // Re-lectura completa desde base de datos en snapshot fresco
+  const finalRtSnap = await getCommandCenterSnapshot("2026-11-20", "ADMIN");
+  const finalMed = finalRtSnap.medications.find((m) => m.id === rtMedCreated.id);
+  assert(
+    finalMed && finalMed.current_stock === 40 && finalMed.name === "RoundTrip Pregabalina 150mg",
+    "T11 Modulo 1/2: stock final 40 y datos de medicamento deben persistir"
+  );
+  const finalEvt = finalRtSnap.upcoming_events.find((e) => e.id === rtEvent.id);
+  assert(
+    finalEvt &&
+      finalEvt.title === "RoundTrip Resonancia Confirmada" &&
+      finalEvt.category === "PROCEDURE" &&
+      finalEvt.estimated_cost === 3100 &&
+      finalEvt.actual_cost === 3050 &&
+      finalEvt.date_is_estimated === false &&
+      finalEvt.notes === "Cita confirmada T11",
+    "T11 Modulo 3: todos los campos del evento actualizado deben persistir"
+  );
+  const finalTopic = finalRtSnap.open_topics.find((t) => t.id === rtTopic.id);
+  const finalAnn = finalTopic?.annotations.find((a) => a.id === rtAnn.id);
+  assert(
+    finalTopic &&
+      finalTopic.title === "RoundTrip Tramite Seguro Actualizado" &&
+      finalTopic.status === "IN_PROGRESS" &&
+      finalTopic.progress_percentage === 60 &&
+      finalTopic.estimated_budget === 4200 &&
+      finalAnn &&
+      finalAnn.content === "Cotizacion actualizada T11" &&
+      finalAnn.estimated_cost === 4050 &&
+      finalAnn.contact_phone === "5587654321",
+    "T11 Modulo 4: tema y anotacion actualizados deben persistir"
+  );
+  const finalExp = finalRtSnap.recent_expenses.find((x) => x.id === rtExpense.id);
+  assert(
+    finalRtSnap.financial_settings.quincenal_budget_cap === 6500 &&
+      finalExp &&
+      finalExp.title === "RoundTrip Estudio Sangre Pagado" &&
+      finalExp.status === "PAID" &&
+      finalExp.amount === 980.5 &&
+      finalExp.provider_or_pharmacy === "Laboratorio Polanco",
+    "T11 Modulo 5: configuracion financiera y gasto deben persistir"
+  );
+  const finalProv = finalRtSnap.care_providers.find((p) => p.id === rtProvider.id);
+  assert(
+    finalRtSnap.patient_profile.full_name === "Paciente RoundTrip T11" &&
+      finalRtSnap.patient_profile.weight_kg === 74.5 &&
+      finalRtSnap.patient_profile.height_cm === 172.5 &&
+      finalRtSnap.patient_profile.blood_type === "O+" &&
+      finalRtSnap.patient_profile.allergies === "Penicilina" &&
+      finalProv &&
+      finalProv.name === "Dra. Sofia Mendez R." &&
+      finalProv.consultation_fee === 2000 &&
+      finalProv.clinic_or_center === "Hospital ABC",
+    "T11 Modulo 6: ficha del paciente y proveedor actualizados deben persistir"
+  );
+
+  // 11i. Cambio fluido de rol ADMIN <-> PATIENT con un solo chat_id
+  const singleChatId = "555000999";
+  const singleRec = await TelegramNotificationService.upsertRecipient({
+    full_name: "Usuario Prueba Unico",
+    role: "ADMIN",
+    telegram_chat_id: singleChatId,
+    receive_med_reminders: false,
+    receive_restock_alerts: true,
+    receive_event_reminders: true,
+    receive_topic_reminders: true,
+    receive_missed_block_alerts: true,
+    receive_weekly_report: true,
+    receive_change_alerts: true,
+  });
+  const startAsAdmin = await TelegramNotificationService.handleWebhookUpdate(
+    {
+      update_id: 91001,
+      message: { message_id: 100, chat: { id: Number(singleChatId) }, text: "/start" },
+    },
+    null,
+    { skipSecretCheck: true }
+  );
+  assert(
+    (startAsAdmin.statusHtml ?? "").includes("CONSOLA ADMINISTRATIVA DE SEGUIMIENTO"),
+    "Con rol ADMIN, /start debe entregar consola administrativa"
+  );
+
+  // Cambiar el mismo chat_id a PATIENT
+  const switchedToPatient = await TelegramNotificationService.updateRecipient(
+    singleRec.id,
+    {
+      full_name: "Usuario Prueba Unico",
+      role: "PATIENT",
+      telegram_chat_id: singleChatId,
+      receive_med_reminders: true,
+      receive_restock_alerts: true, // debe forzarse a FALSE en DB por ser PATIENT
+      receive_event_reminders: true,
+      receive_topic_reminders: true,
+      receive_missed_block_alerts: true,
+      receive_weekly_report: true,
+      receive_change_alerts: true,
+    },
+    "T11 Verifier"
+  );
+  assert(
+    switchedToPatient.role === "PATIENT" &&
+      switchedToPatient.receive_restock_alerts === false &&
+      switchedToPatient.receive_weekly_report === false,
+    "Al cambiar a PATIENT, permisos admin-only deben limpiarse en DB"
+  );
+  const startAsPatient = await TelegramNotificationService.handleWebhookUpdate(
+    {
+      update_id: 91002,
+      message: { message_id: 101, chat: { id: Number(singleChatId) }, text: "/start" },
+    },
+    null,
+    { skipSecretCheck: true }
+  );
+  assert(
+    (startAsPatient.statusHtml ?? "").includes("TERMINAL CLINICA DEL PACIENTE"),
+    "Al cambiar a PATIENT, /start debe entregar inmediatamente menu/teclado de Paciente"
+  );
+
+  // Limpiar registros temporales de T11
+  await DoseClusteringService.deleteMedicationPermanently(rtMedCreated.id);
+  await ClinicalEventsService.deleteClinicalEvent(rtEvent.id);
+  await FollowUpTopicsService.deleteFollowUpTopic(rtTopic.id);
+  await FinancialPlannerService.deleteExpense(rtExpense.id);
+  await PatientDossierService.deleteCareProvider(rtProvider.id);
+  await TelegramNotificationService.deleteRecipient(singleRec.id);
+
+  // Verificar que dispatchQueuedNotifications devuelve arreglo errors (incluyendo last_error)
+  const dispatchRes = await TelegramNotificationService.dispatchQueuedNotifications();
+  assert(
+    Array.isArray(dispatchRes.errors),
+    "dispatchQueuedNotifications debe incluir detalle estructurado errors"
+  );
+
+  await closeDbForTests();
+  console.log(
+    "  OK: Persistencia round-trip en los 6 modulos, guard de produccion, rol dinamico y despachador verificados."
+  );
+
+  console.log("\n=== TODAS LAS PRUEBAS (T1 - T11) PASARON EXITOSAMENTE ===");
 }
 
 runVerification().catch((err) => {

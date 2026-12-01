@@ -505,11 +505,18 @@ export interface GovernanceAuditLog {
   created_at: string;
 }
 
+export interface SystemDiagnostics {
+  dbEngine: "NEON_POOL" | "PGLITE_LOCAL";
+  environment: "VERCEL_PROD" | "VERCEL_PREVIEW" | "LOCAL";
+  webhookConfigured: boolean;
+}
+
 export interface CommandCenterSnapshot {
   generated_at: string;
   target_date: string;
   db_mode: "NEON_POOL" | "LOCAL_POSTGRES";
   telegram_configured: boolean;
+  systemDiagnostics: SystemDiagnostics | null;
   today_clusters: TodayClusterBlock[];
   unclustered_today_intakes: ClusterIntakeItem[];
   resting_medications_today: RestingMedicationToday[];

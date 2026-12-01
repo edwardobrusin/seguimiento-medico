@@ -5,6 +5,7 @@ import {
   Activity,
   AlertCircle,
   Check,
+  Database,
   Edit3,
   FileHeart,
   History,
@@ -30,6 +31,7 @@ import {
   formatCurrencyMxn,
   formatDateOnlyEs,
   formatDateTimeEs,
+  parseOptionalNumberInput,
 } from "@/lib/utils";
 import { ClinicalModal } from "./ClinicalModal";
 import { IconActionButton } from "./IconActionButton";
@@ -90,20 +92,6 @@ interface PatientDossierViewProps {
   ) => Promise<void>;
   onRestoreVersion: (medicationId: string, versionId: string) => Promise<void>;
   onMarkVersionReviewed: (versionId: string) => Promise<void>;
-}
-
-function parseOptionalPos(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const n = Number(trimmed);
-  return Number.isFinite(n) && n > 0 ? n : null;
-}
-
-function parseOptionalNonNeg(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const n = Number(trimmed);
-  return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
 export function PatientDossierView({
@@ -196,14 +184,24 @@ export function PatientDossierView({
       setProfileError("Ingresa el nombre completo del paciente.");
       return;
     }
+    const parsedWeight = parseOptionalNumberInput(pWeight);
+    if (!parsedWeight.valid || (parsedWeight.value !== null && parsedWeight.value <= 0)) {
+      setProfileError("El peso (kg) debe ser un numero mayor a 0 o dejarse vacio.");
+      return;
+    }
+    const parsedHeight = parseOptionalNumberInput(pHeight);
+    if (!parsedHeight.valid || (parsedHeight.value !== null && parsedHeight.value <= 0)) {
+      setProfileError("La estatura (cm) debe ser un numero mayor a 0 o dejarse vacia.");
+      return;
+    }
     setSavingProfile(true);
     try {
       await onUpdateProfile({
         full_name: pFullName.trim(),
         birth_date: pBirthDate.trim() || null,
         blood_type: pBloodType.trim() || null,
-        weight_kg: parseOptionalPos(pWeight),
-        height_cm: parseOptionalPos(pHeight),
+        weight_kg: parsedWeight.value,
+        height_cm: parsedHeight.value,
         allergies: pAllergies.trim() || null,
         chronic_conditions: pConditions.trim() || null,
         insurance_provider: pInsurance.trim() || null,
@@ -262,13 +260,18 @@ export function PatientDossierView({
       setProviderError("Nombre y especialidad son obligatorios.");
       return;
     }
+    const parsedFee = parseOptionalNumberInput(prFee);
+    if (!parsedFee.valid || (parsedFee.value !== null && parsedFee.value < 0)) {
+      setProviderError("El costo de consulta debe ser mayor o igual a 0 o dejarse vacio.");
+      return;
+    }
     const payload = {
       name: prName.trim(),
       specialty: prSpecialty.trim(),
       clinic_or_center: prClinic.trim() || null,
       city: prCity.trim() || null,
       phone: prPhone.trim() || null,
-      consultation_fee: parseOptionalNonNeg(prFee),
+      consultation_fee: parsedFee.value,
       address: prAddress.trim() || null,
       notes: prNotes.trim() || null,
       is_active: prActive,
@@ -616,6 +619,44 @@ export function PatientDossierView({
       {/* SECCIONES EXCLUSIVAS DE ADMINISTRADOR (Ocultas en modo sigiloso para Paciente) */}
       {isAdmin && (
         <>
+          {/* 0. Indicador de Persistencia en Vivo */}
+          <section className="clinical-card px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-[#F8FAFC]">
+            <div className="flex flex-wrap items-center gap-2.5 text-[12px] font-mono text-[#334155]">
+              <Database
+                className="w-4 h-4 text-[#0E7490] shrink-0"
+                aria-hidden="true"
+              />
+              <span>
+                Base de datos activa:{" "}
+                <strong
+                  className={cn(
+                    (snapshot.systemDiagnostics?.dbEngine ??
+                      (snapshot.db_mode === "NEON_POOL"
+                        ? "NEON_POOL"
+                        : "PGLITE_LOCAL")) === "NEON_POOL"
+                      ? "text-[#065F46]"
+                      : "text-[#92400E]"
+                  )}
+                >
+                  {snapshot.systemDiagnostics?.dbEngine ??
+                    (snapshot.db_mode === "NEON_POOL"
+                      ? "NEON_POOL"
+                      : "PGLITE_LOCAL")}
+                </strong>
+              </span>
+              <span className="text-[#CBD5E1]">|</span>
+              <span>
+                Entorno:{" "}
+                <strong className="text-[#0F172A]">
+                  {snapshot.systemDiagnostics?.environment ?? "LOCAL"}
+                </strong>
+              </span>
+            </div>
+            <span className="text-[12px] text-[#64748B]">
+              Persistencia verificada en tiempo real (solo visible para Administrador).
+            </span>
+          </section>
+
           {/* 1. Control de Versiones y Cambios en Medicamentos */}
           <section className="clinical-card p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">

@@ -26,6 +26,7 @@ import {
   formatCurrencyMxn,
   formatDateTimeEs,
   getDaysUntil,
+  parseOptionalNumberInput,
   toLocalDateTimeInput,
 } from "@/lib/utils";
 import { CascadeTimeline } from "./CascadeTimeline";
@@ -66,13 +67,6 @@ interface ClinicalEventsViewProps {
   onRescheduleEvent: (eventId: string, newDatetime: string) => Promise<void>;
   onReopenEvent: (eventId: string) => Promise<void>;
   onDeleteEvent: (eventId: string) => Promise<void>;
-}
-
-function parseOptionalNonNeg(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const n = Number(trimmed);
-  return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
 export function ClinicalEventsView({
@@ -207,6 +201,24 @@ export function ClinicalEventsView({
       return;
     }
 
+    const parsedEstCost = parseOptionalNumberInput(estimatedCost);
+    if (
+      !parsedEstCost.valid ||
+      (parsedEstCost.value !== null && parsedEstCost.value < 0)
+    ) {
+      setEventFormError("El costo estimado debe ser mayor o igual a 0.");
+      return;
+    }
+    const parsedActCost = parseOptionalNumberInput(actualCost);
+    if (
+      editingEvent &&
+      (!parsedActCost.valid ||
+        (parsedActCost.value !== null && parsedActCost.value < 0))
+    ) {
+      setEventFormError("El costo real debe ser mayor o igual a 0.");
+      return;
+    }
+
     const payload: SaveClinicalEventPayload = {
       ...(editingEvent ? { event_id: editingEvent.id } : {}),
       title: title.trim(),
@@ -218,8 +230,8 @@ export function ClinicalEventsView({
       recurrence_interval_days: parsedInterval,
       medication_id: medicationId || null,
       preparation_instructions: prepInstructions.trim() || null,
-      estimated_cost: parseOptionalNonNeg(estimatedCost),
-      ...(editingEvent ? { actual_cost: parseOptionalNonNeg(actualCost) } : {}),
+      estimated_cost: parsedEstCost.value,
+      ...(editingEvent ? { actual_cost: parsedActCost.value } : {}),
       periodicity_label: periodicityLabel.trim() || null,
       date_is_estimated: dateIsEstimated,
       notes: notes.trim() || null,
@@ -282,7 +294,15 @@ export function ClinicalEventsView({
     if (!completeTarget) return;
     setCompleteError(null);
 
-    const costNum = parseOptionalNonNeg(completeActualCost);
+    const parsedCost = parseOptionalNumberInput(completeActualCost);
+    if (
+      !parsedCost.valid ||
+      (parsedCost.value !== null && parsedCost.value < 0)
+    ) {
+      setCompleteError("El costo real debe ser mayor o igual a 0.");
+      return;
+    }
+    const costNum = parsedCost.value;
     setSavingComplete(true);
     try {
       await onCompleteEvent(completeTarget.id, {

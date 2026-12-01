@@ -4,31 +4,33 @@ import { getActorLabel, requireAdmin, requireSession } from "@/lib/auth/session"
 import { formatApiError } from "@/lib/api-error";
 import { FollowUpTopicsService } from "@/lib/services/follow-up-topics.service";
 import { NO_STORE_HEADERS, safeRevalidateHome } from "@/lib/vercel-cache";
+import { optionalNullableNumber, optionalNullableString } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
+export const revalidate = 0;
 export const preferredRegion = "iad1";
 
 const topicActionSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("create_topic"),
-    title: z.string().min(1).max(200),
-    description: z.string().nullable().optional(),
-    priority: z.number().int().min(1).max(3).default(2),
+    title: z.string().trim().min(1).max(200),
+    description: optionalNullableString(),
+    priority: z.coerce.number().int().min(1).max(3).default(2),
     deadline_at: z.string().min(1),
-    estimated_budget: z.number().min(0).nullable().optional(),
+    estimated_budget: optionalNullableNumber(z.number().min(0)),
   }),
   z.object({
     action: z.literal("update_topic"),
     topic_id: z.string().uuid(),
-    title: z.string().min(1).max(200).optional(),
+    title: z.string().trim().min(1).max(200).optional(),
     status: z
       .enum(["PENDING", "IN_PROGRESS", "WAITING_RESPONSE", "COMPLETED"])
       .optional(),
-    priority: z.number().int().min(1).max(3).optional(),
-    progress_percentage: z.number().int().min(0).max(100).optional(),
+    priority: z.coerce.number().int().min(1).max(3).optional(),
+    progress_percentage: z.coerce.number().int().min(0).max(100).optional(),
     deadline_at: z.string().optional(),
-    description: z.string().nullable().optional(),
-    estimated_budget: z.number().min(0).nullable().optional(),
+    description: optionalNullableString(),
+    estimated_budget: optionalNullableNumber(z.number().min(0)),
   }),
   z.object({
     action: z.literal("delete_topic"),
@@ -37,26 +39,26 @@ const topicActionSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("add_annotation"),
     topic_id: z.string().uuid(),
-    author: z.string().max(100).nullable().optional(),
+    author: optionalNullableString(100),
     note_type: z
       .enum(["PROPOSAL", "CONTACT", "UPDATE", "QUOTE"])
       .default("PROPOSAL"),
-    contact_name: z.string().max(150).nullable().optional(),
-    contact_phone: z.string().max(50).nullable().optional(),
-    estimated_cost: z.number().min(0).nullable().optional(),
-    content: z.string().min(1),
+    contact_name: optionalNullableString(150),
+    contact_phone: optionalNullableString(50),
+    estimated_cost: optionalNullableNumber(z.number().min(0)),
+    content: z.string().trim().min(1),
   }),
   z.object({
     action: z.literal("update_annotation"),
     annotation_id: z.string().uuid(),
-    author: z.string().max(100).nullable().optional(),
+    author: optionalNullableString(100),
     note_type: z
       .enum(["PROPOSAL", "CONTACT", "UPDATE", "QUOTE"])
       .default("PROPOSAL"),
-    contact_name: z.string().max(150).nullable().optional(),
-    contact_phone: z.string().max(50).nullable().optional(),
-    estimated_cost: z.number().min(0).nullable().optional(),
-    content: z.string().min(1),
+    contact_name: optionalNullableString(150),
+    contact_phone: optionalNullableString(50),
+    estimated_cost: optionalNullableNumber(z.number().min(0)),
+    content: z.string().trim().min(1),
   }),
   z.object({
     action: z.literal("delete_annotation"),
@@ -65,7 +67,7 @@ const topicActionSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("convert_to_event"),
     topic_id: z.string().uuid(),
-    title: z.string().min(1).max(200),
+    title: z.string().trim().min(1).max(200),
     category: z.enum([
       "APPOINTMENT",
       "INJECTION",
@@ -73,11 +75,11 @@ const topicActionSchema = z.discriminatedUnion("action", [
       "PROCEDURE",
       "OTHER",
     ]),
-    specialist_or_center: z.string().nullable().optional(),
-    location_address: z.string().nullable().optional(),
+    specialist_or_center: optionalNullableString(150),
+    location_address: optionalNullableString(),
     event_datetime: z.string().min(1),
-    estimated_cost: z.number().min(0).nullable().optional(),
-    preparation_instructions: z.string().nullable().optional(),
+    estimated_cost: optionalNullableNumber(z.number().min(0)),
+    preparation_instructions: optionalNullableString(),
     mark_topic_completed: z.boolean().default(true),
   }),
 ]);

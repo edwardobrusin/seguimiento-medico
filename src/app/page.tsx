@@ -4,6 +4,7 @@ import { ClinicalShell } from "@/components/clinical/ClinicalShell";
 import { LoginView } from "@/components/clinical/LoginView";
 
 export const dynamic = "force-dynamic";
+export const revalidate = 0;
 export const preferredRegion = "iad1";
 
 export default async function HomePage() {

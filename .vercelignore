@@ -1,0 +1,5 @@
+skills/
+.pgdata/
+scripts/
+DIRECTOR_HANDOFF.md
+.env.local

@@ -1,7 +1,8 @@
 import { revalidatePath } from "next/cache";
 
 export const NO_STORE_HEADERS = {
-  "Cache-Control": "no-store, no-cache, must-revalidate",
+  "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate",
+  Pragma: "no-cache",
 } as const;
 
 export function safeRevalidateHome(): void {
