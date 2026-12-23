@@ -1,5 +1,11 @@
-skills/
+.env
+.env.*
+!.env.example
 .pgdata/
+skills/
 scripts/
+tsconfig.tsbuildinfo
+PRODUCTION_AUDIT_REPORT.md
 DIRECTOR_HANDOFF.md
-.env.local
+NEON_COMPUTE_OPTIMIZATION_PLAN.md
+*.log

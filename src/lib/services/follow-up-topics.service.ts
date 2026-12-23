@@ -1,3 +1,4 @@
+import { DomainError } from "@/lib/api-error";
 import { query, withTransaction } from "@/lib/db/client";
 import type {
   ClinicalEventItem,
@@ -105,7 +106,7 @@ export class FollowUpTopicsService {
       );
       const prev = prevRes.rows[0];
       if (!prev) {
-        throw new Error("Tema de seguimiento no encontrado.");
+        throw new DomainError("Tema de seguimiento no encontrado.", 404);
       }
 
       const nextTitle = updates.title?.trim() || prev.title;
@@ -227,7 +228,7 @@ export class FollowUpTopicsService {
       );
       const deleted = res.rows[0];
       if (!deleted) {
-        throw new Error("Tema de seguimiento no encontrado.");
+        throw new DomainError("Tema de seguimiento no encontrado.", 404);
       }
 
       await GovernanceAuditService.log(
@@ -250,6 +251,7 @@ export class FollowUpTopicsService {
     input: AddAnnotationInput,
     actor = "Consola Clinica Web"
   ): Promise<TopicAnnotation> {
+    const serverAuthor = actor.trim() || "Consola Clinica Web";
     const res = await query<TopicAnnotation>(
       `INSERT INTO topic_annotations (
          topic_id, author, note_type, contact_name, contact_phone, estimated_cost, content
@@ -258,7 +260,7 @@ export class FollowUpTopicsService {
          estimated_cost::float8 AS estimated_cost`,
       [
         input.topic_id,
-        input.author?.trim() || "Cuidador",
+        serverAuthor,
         input.note_type,
         input.contact_name?.trim() || null,
         input.contact_phone?.trim() || null,
@@ -283,9 +285,10 @@ export class FollowUpTopicsService {
     input: UpdateAnnotationInput,
     actor = "Consola Clinica Web"
   ): Promise<TopicAnnotation> {
+    const serverAuthor = actor.trim() || "Consola Clinica Web";
     const res = await query<TopicAnnotation>(
       `UPDATE topic_annotations
-       SET author = COALESCE($2, author),
+       SET author = $2,
            note_type = $3,
            contact_name = $4,
            contact_phone = $5,
@@ -297,7 +300,7 @@ export class FollowUpTopicsService {
          estimated_cost::float8 AS estimated_cost`,
       [
         annotationId,
-        input.author?.trim() || null,
+        serverAuthor,
         input.note_type,
         input.contact_name?.trim() || null,
         input.contact_phone?.trim() || null,
@@ -307,7 +310,7 @@ export class FollowUpTopicsService {
     );
     const updated = res.rows[0];
     if (!updated) {
-      throw new Error("Anotacion de bitacora no encontrada.");
+      throw new DomainError("Anotacion de bitacora no encontrada.", 404);
     }
     await GovernanceAuditService.log({
       entity_type: "TOPIC_ANNOTATION",
@@ -332,7 +335,7 @@ export class FollowUpTopicsService {
     );
     const deleted = res.rows[0];
     if (!deleted) {
-      throw new Error("Anotacion de bitacora no encontrada.");
+      throw new DomainError("Anotacion de bitacora no encontrada.", 404);
     }
     await GovernanceAuditService.log({
       entity_type: "TOPIC_ANNOTATION",

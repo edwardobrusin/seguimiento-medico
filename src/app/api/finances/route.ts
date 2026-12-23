@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getActorLabel, requireAdmin, requireSession } from "@/lib/auth/session";
+import { AuthError, getActorLabel, requireSession } from "@/lib/auth/session";
 import { formatApiError } from "@/lib/api-error";
 import { FinancialPlannerService } from "@/lib/services/financial-planner.service";
 import { NO_STORE_HEADERS, safeRevalidateHome } from "@/lib/vercel-cache";
@@ -90,13 +90,26 @@ const financesActionSchema = z.discriminatedUnion("action", [
 
 export async function POST(req: Request) {
   try {
+    const session = await requireSession();
     const raw = await req.json();
     const body = financesActionSchema.parse(raw);
 
-    const session =
-      body.action === "delete_expense"
-        ? await requireAdmin()
-        : await requireSession();
+    if (body.action === "delete_expense" && session.role !== "ADMIN") {
+      throw new AuthError(
+        403,
+        "No cuentas con autorizacion para eliminar gastos clinicos."
+      );
+    }
+    if (
+      body.action === "update_expense" &&
+      body.status === "CANCELLED" &&
+      session.role !== "ADMIN"
+    ) {
+      throw new AuthError(
+        403,
+        "Solo el administrador puede cancelar gastos clinicos."
+      );
+    }
     const actor = getActorLabel(session);
 
     if (body.action === "update_settings") {
@@ -124,7 +137,8 @@ export async function POST(req: Request) {
       const expense = await FinancialPlannerService.updateExpense(
         body.expense_id,
         body,
-        actor
+        actor,
+        { role: session.role }
       );
       safeRevalidateHome();
       return NextResponse.json(

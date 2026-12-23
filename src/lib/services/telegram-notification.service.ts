@@ -1,3 +1,5 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import { DomainError } from "@/lib/api-error";
 import { query, withTransaction, type DbExecutor } from "@/lib/db/client";
 import { safeRevalidateHome } from "@/lib/vercel-cache";
 import {
@@ -6,7 +8,7 @@ import {
   PRIORITY_TAG,
   TASK_STATUS_TAG,
 } from "@/lib/clinical-labels";
-import { getClinicalDateParts } from "@/lib/utils";
+import { escapeHtml, getClinicalDateParts } from "@/lib/utils";
 import type {
   AlertMonitoringSettings,
   AlertStage,
@@ -37,12 +39,19 @@ export const ADMIN_PERSISTENT_KEYBOARD = {
   is_persistent: true,
 };
 
+const ADMIN_TELEGRAM_ROLES = new Set([
+  "ADMIN",
+  "PRIMARY_CAREGIVER",
+  "FAMILY_MEMBER",
+  "CAREGIVER",
+]);
+
 export function isPatientTelegramRole(role: string | null | undefined): boolean {
   return (role ?? "").trim().toUpperCase() === "PATIENT";
 }
 
 export function isAdminTelegramRole(role: string | null | undefined): boolean {
-  return !isPatientTelegramRole(role);
+  return ADMIN_TELEGRAM_ROLES.has((role ?? "").trim().toUpperCase());
 }
 
 export interface TelegramUpdatePayload {
@@ -71,6 +80,7 @@ export interface TelegramUpdatePayload {
       message_id: number;
       chat: {
         id: number | string;
+        type?: string;
       };
       text?: string;
     };
@@ -199,11 +209,46 @@ const TOGGLEABLE_COLUMNS: Record<RecipientToggleField, string> = {
   is_active: "is_active",
 };
 
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+function timingSafeEqualStrings(a: string, b: string): boolean {
+  const hashA = createHash("sha256").update(a, "utf8").digest();
+  const hashB = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(hashA, hashB);
+}
+
+function clampTelegramHtml(html: string, maxLen = 4096): string {
+  if (html.length <= maxLen) return html;
+  const suffix = "\n<code>[...mensaje truncado]</code>";
+  const limit = Math.max(0, maxLen - suffix.length);
+  let cut = html.slice(0, limit);
+  cut = cut.replace(/<[^>]*$/, "").replace(/&[a-zA-Z0-9#]*$/, "");
+
+  const stack: string[] = [];
+  const tagRe = /<(\/?)(b|code)>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(cut)) !== null) {
+    const isClose = m[1] === "/";
+    const tag = m[2].toLowerCase();
+    if (!isClose) {
+      stack.push(tag);
+    } else {
+      const idx = stack.lastIndexOf(tag);
+      if (idx !== -1) {
+        stack.splice(idx, 1);
+      }
+    }
+  }
+  const closers = stack
+    .reverse()
+    .map((t) => `</${t}>`)
+    .join("");
+  const maxBodyLen = Math.max(0, maxLen - closers.length - suffix.length);
+  if (cut.length > maxBodyLen) {
+    cut = cut
+      .slice(0, maxBodyLen)
+      .replace(/<[^>]*$/, "")
+      .replace(/&[a-zA-Z0-9#]*$/, "");
+  }
+  return `${cut}${closers}${suffix}`;
 }
 
 function truncateCallbackData(raw: string, maxBytes = 64): string {
@@ -235,7 +280,7 @@ function normalizeHttpOrigin(raw: string): string {
     return raw;
   }
   if (/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(raw)) {
-    throw new Error(
+    throw new DomainError(
       "URL base invalida: solo se permiten protocolos http:// o https://."
     );
   }
@@ -314,25 +359,44 @@ function mergeDeliveredMessageRefs(
   return Array.from(byKey.values());
 }
 
+function redactTelegramToken(text: string): string {
+  return text
+    .replace(/\/bot[^/\s]+/gi, "/bot[REDACTED]")
+    .replace(/\bbot\d+:[A-Za-z0-9_-]+/gi, "bot[REDACTED]");
+}
+
 async function callTelegramApi<T = unknown>(
   token: string,
   method: string,
   payload?: Record<string, unknown>
 ): Promise<{ ok: boolean; result?: T; description?: string }> {
-  const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: payload ? JSON.stringify(payload) : undefined,
-  });
-  const data = (await res.json().catch(() => ({}))) as {
-    ok?: boolean;
-    result?: T;
-    description?: string;
-  };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.description || `Telegram API error HTTP ${res.status}`);
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: payload ? JSON.stringify(payload) : undefined,
+      signal: AbortSignal.timeout(4000),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      result?: T;
+      description?: string;
+    };
+    if (!res.ok || !data.ok) {
+      throw new Error(
+        redactTelegramToken(
+          data.description || `Telegram API error HTTP ${res.status}`
+        )
+      );
+    }
+    return { ok: true, result: data.result };
+  } catch (err) {
+    const detail =
+      err instanceof Error
+        ? redactTelegramToken(err.message)
+        : "Error de comunicacion con Telegram API";
+    throw new Error(detail);
   }
-  return { ok: true, result: data.result };
 }
 
 async function sendTelegramMessageSafe(
@@ -350,12 +414,13 @@ async function sendTelegramMessageSafe(
     };
   }
   try {
+    const clampedText = clampTelegramHtml(text, 4096);
     const resp = await callTelegramApi<{ message_id: number }>(
       botToken,
       "sendMessage",
       {
         chat_id: chatId,
-        text,
+        text: clampedText,
         parse_mode: "HTML",
         ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
       }
@@ -381,10 +446,11 @@ async function editTelegramMessageSafe(
 ): Promise<void> {
   if (!botToken) return;
   try {
+    const clampedText = clampTelegramHtml(text, 4096);
     await callTelegramApi(botToken, "editMessageText", {
       chat_id: chatId,
       message_id: messageId,
-      text,
+      text: clampedText,
       parse_mode: "HTML",
       ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     });
@@ -633,7 +699,7 @@ export class TelegramNotificationService {
        JOIN medications m ON m.id = il.medication_id
        LEFT JOIN intake_clusters ic ON ic.id = il.cluster_id
        WHERE il.cluster_id = $1::uuid
-         AND (il.scheduled_for AT TIME ZONE 'America/Mexico_City')::date = $2::date
+         AND il.scheduled_date_local = $2::date
        ORDER BY m.name ASC`,
       [clusterId, dateStr]
     );
@@ -685,9 +751,13 @@ export class TelegramNotificationService {
    */
   static async evaluateMissedBlockAlerts(
     now: Date = new Date(),
-    options?: { graceOverrideMins?: number }
+    options?: {
+      graceOverrideMins?: number;
+      preloadedSettings?: AlertMonitoringSettings;
+    }
   ): Promise<{ queued: number }> {
-    const settings = await this.getMonitoringSettings();
+    const settings =
+      options?.preloadedSettings ?? (await this.getMonitoringSettings());
     if (!settings.missed_block_alerts_enabled && options?.graceOverrideMins === undefined) {
       return { queued: 0 };
     }
@@ -697,45 +767,77 @@ export class TelegramNotificationService {
     const tz = settings.timezone || "America/Mexico_City";
     const { dateStr, totalMinutes } = getClinicalDateParts(tz, now);
 
-    const pendingBlocksRes = await query<{
-      cluster_id: string;
-      cluster_label: string;
+    const isCdmx = tz === "America/Mexico_City";
+    const pendingRes = await query<{
+      intake_log_id: string;
+      cluster_id: string | null;
+      cluster_label: string | null;
       anchor_time: string;
       med_name: string;
       dose: string;
     }>(
       `SELECT
+         il.id AS intake_log_id,
          ic.id AS cluster_id,
          ic.label AS cluster_label,
-         ic.anchor_time::text AS anchor_time,
+         COALESCE(
+           ic.anchor_time::text,
+           ms.effective_clustered_time::text,
+           (il.scheduled_for AT TIME ZONE $2)::time::text
+         ) AS anchor_time,
          m.name AS med_name,
          (il.quantity_deducted::float8 || ' ' || m.presentation) AS dose
        FROM intake_logs il
-       JOIN intake_clusters ic ON ic.id = il.cluster_id
        JOIN medications m ON m.id = il.medication_id
-       WHERE (il.scheduled_for AT TIME ZONE $2)::date = $1::date
+       LEFT JOIN intake_clusters ic ON ic.id = il.cluster_id AND ic.is_active = TRUE
+       LEFT JOIN medication_schedules ms ON ms.id = il.schedule_id
+       WHERE ${
+         isCdmx
+           ? "il.scheduled_date_local = $1::date"
+           : "(il.scheduled_for AT TIME ZONE $2)::date = $1::date"
+       }
          AND il.status = 'PENDING'
-         AND ic.is_active = TRUE
          AND m.is_active = TRUE
-       ORDER BY ic.anchor_time ASC, m.name ASC`,
-      [dateStr, tz]
+         AND (il.cluster_id IS NULL OR ic.id IS NOT NULL)
+       ORDER BY anchor_time ASC, m.name ASC`,
+      isCdmx ? [dateStr, tz] : [dateStr, tz]
     );
 
     const byCluster = new Map<
       string,
       { label: string; anchorTime: string; items: Array<{ name: string; dose: string }> }
     >();
-    for (const r of pendingBlocksRes.rows) {
-      const existing = byCluster.get(r.cluster_id) ?? {
-        label: r.cluster_label,
-        anchorTime: r.anchor_time,
-        items: [],
-      };
-      existing.items.push({ name: r.med_name, dose: r.dose });
-      byCluster.set(r.cluster_id, existing);
+    const unclusteredRows: Array<{
+      intake_log_id: string;
+      anchor_time: string;
+      med_name: string;
+      dose: string;
+    }> = [];
+
+    for (const r of pendingRes.rows) {
+      if (r.cluster_id && r.cluster_label) {
+        const existing = byCluster.get(r.cluster_id) ?? {
+          label: r.cluster_label,
+          anchorTime: r.anchor_time,
+          items: [],
+        };
+        existing.items.push({ name: r.med_name, dose: r.dose });
+        byCluster.set(r.cluster_id, existing);
+      } else {
+        unclusteredRows.push({
+          intake_log_id: r.intake_log_id,
+          anchor_time: r.anchor_time,
+          med_name: r.med_name,
+          dose: r.dose,
+        });
+      }
     }
 
-    let queued = 0;
+    const sourceIds: string[] = [];
+    const titles: string[] = [];
+    const messages: string[] = [];
+    const callbacks: string[] = [];
+    const idempotencyKeys: string[] = [];
 
     for (const [clusterId, block] of byCluster.entries()) {
       const [hhStr, mmStr] = block.anchorTime.split(":");
@@ -745,10 +847,6 @@ export class TelegramNotificationService {
       }
 
       const hhmm = block.anchorTime.slice(0, 5);
-      const idempotencyKey = `MISSED_CLUSTER_${clusterId}_${dateStr}`;
-      const callbackPayload = truncateCallbackData(
-        `ack_missed:${clusterId}:${dateStr}`
-      );
       const itemLines = block.items
         .map((it, idx) => `${idx + 1}. <b>${escapeHtml(it.name)}</b> (${escapeHtml(it.dose)})`)
         .join("\n");
@@ -756,37 +854,75 @@ export class TelegramNotificationService {
       const message = [
         `<b>[ALERTA ADMIN - BLOQUE NO MARCADO COMO TOMADO]</b>`,
         `No se marco como tomado el <b>${escapeHtml(block.label)}</b> (${hhmm}).`,
-        `Tiempo transcurrido desde la hora ancla: >= ${graceMins} minutos.`,
+        `Tiempo transcurrido desde la hora ancla: &gt;= ${graceMins} minutos.`,
         "----------------------------------------",
         itemLines,
         "----------------------------------------",
         "Por favor verificar directamente con el paciente.",
       ].join("\n");
 
-      const insRes = await query<{ id: string }>(
-        `INSERT INTO notification_queue (
-           source_type, source_id, stage, trigger_at, status,
-           title, message, callback_action_payload, idempotency_key
-         ) VALUES (
-           'MISSED_INTAKE_ALERT', $1::uuid, 'EXACT_TIME', NOW(), 'QUEUED',
-           $2, $3, $4, $5
-         )
-         ON CONFLICT (idempotency_key) DO NOTHING
-         RETURNING id`,
-        [
-          clusterId,
-          `[NO MARCADO - ${hhmm}] ${block.label}`,
-          message,
-          callbackPayload,
-          idempotencyKey,
-        ]
-      );
-      if (insRes.rowCount > 0) {
-        queued += 1;
-      }
+      sourceIds.push(clusterId);
+      titles.push(`[NO MARCADO - ${hhmm}] ${block.label}`);
+      messages.push(message);
+      callbacks.push(truncateCallbackData(`ack_missed:${clusterId}:${dateStr}`));
+      idempotencyKeys.push(`MISSED_CLUSTER_${clusterId}_${dateStr}`);
     }
 
-    return { queued };
+    for (const row of unclusteredRows) {
+      const [hhStr, mmStr] = row.anchor_time.split(":");
+      const anchorMinutes = Number(hhStr) * 60 + Number(mmStr || 0);
+      if (totalMinutes < anchorMinutes + graceMins) {
+        continue;
+      }
+
+      const hhmm = row.anchor_time.slice(0, 5);
+      const message = [
+        `<b>[ALERTA ADMIN - TOMA INDIVIDUAL NO MARCADA]</b>`,
+        `No se marco como tomada: <b>${escapeHtml(row.med_name)}</b> (${escapeHtml(row.dose)}) de las ${hhmm}.`,
+        `Tiempo transcurrido desde la hora programada: &gt;= ${graceMins} minutos.`,
+        "----------------------------------------",
+        "Por favor verificar directamente con el paciente.",
+      ].join("\n");
+
+      sourceIds.push(row.intake_log_id);
+      titles.push(`[NO MARCADA - ${hhmm}] ${row.med_name}`);
+      messages.push(message);
+      callbacks.push(truncateCallbackData(`ack_missed:${row.intake_log_id}`));
+      idempotencyKeys.push(`MISSED_LOG_${row.intake_log_id}_${dateStr}`);
+    }
+
+    if (sourceIds.length === 0) {
+      return { queued: 0 };
+    }
+
+    const insRes = await query<{ id: string }>(
+      `INSERT INTO notification_queue (
+         source_type, source_id, stage, trigger_at, status,
+         title, message, callback_action_payload, idempotency_key
+       )
+       SELECT
+         'MISSED_INTAKE_ALERT',
+         u.source_id,
+         'EXACT_TIME',
+         NOW(),
+         'QUEUED',
+         u.title,
+         u.message,
+         u.callback_payload,
+         u.idempotency_key
+       FROM UNNEST(
+         $1::uuid[],
+         $2::text[],
+         $3::text[],
+         $4::text[],
+         $5::text[]
+       ) AS u(source_id, title, message, callback_payload, idempotency_key)
+       ON CONFLICT (idempotency_key) DO NOTHING
+       RETURNING id`,
+      [sourceIds, titles, messages, callbacks, idempotencyKeys]
+    );
+
+    return { queued: insRes.rowCount };
   }
 
   /**
@@ -794,9 +930,14 @@ export class TelegramNotificationService {
    */
   static async evaluateWeeklyReportSchedule(
     now: Date = new Date(),
-    forceNow = false
+    forceNow = false,
+    options?: {
+      preloadedSettings?: AlertMonitoringSettings;
+      skipExistingCheck?: boolean;
+    }
   ): Promise<{ queued: boolean; idempotencyKey?: string }> {
-    const settings = await this.getMonitoringSettings();
+    const settings =
+      options?.preloadedSettings ?? (await this.getMonitoringSettings());
     if (!settings.weekly_report_enabled && !forceNow) {
       return { queued: false };
     }
@@ -819,12 +960,14 @@ export class TelegramNotificationService {
       `ack_report:${parts.isoWeekKey}`
     );
 
-    const existing = await query<{ id: string }>(
-      `SELECT id FROM notification_queue WHERE idempotency_key = $1 LIMIT 1`,
-      [idempotencyKey]
-    );
-    if (existing.rows.length > 0) {
-      return { queued: false };
+    if (!options?.skipExistingCheck) {
+      const existing = await query<{ id: string }>(
+        `SELECT id FROM notification_queue WHERE idempotency_key = $1 LIMIT 1`,
+        [idempotencyKey]
+      );
+      if (existing.rows.length > 0) {
+        return { queued: false };
+      }
     }
 
     const reportHtml = await this.generateWeeklyBehaviorReportHtml();
@@ -887,72 +1030,86 @@ export class TelegramNotificationService {
 
   static async generateWeeklyBehaviorReportHtml(): Promise<string> {
     const parts = getClinicalDateParts("America/Mexico_City");
-    const [
-      globalRes,
-      byClusterRes,
-      byMedRes,
-      patientChangesRes,
-      lowStockRes,
-      eventsRes,
-    ] = await Promise.all([
-      query<{
+    type WeeklyPayload = {
+      global: {
         total: number;
         taken: number;
         delayed: number;
         skipped: number;
         pending: number;
-      }>(
-        `SELECT
-           COUNT(*)::int AS total,
-           COUNT(*) FILTER (WHERE status = 'TAKEN')::int AS taken,
-           COUNT(*) FILTER (WHERE status = 'DELAYED')::int AS delayed,
-           COUNT(*) FILTER (WHERE status = 'SKIPPED')::int AS skipped,
-           COUNT(*) FILTER (WHERE status = 'PENDING')::int AS pending
-         FROM intake_logs
-         WHERE scheduled_for >= NOW() - INTERVAL '7 days'`
-      ),
-      query<{
+      };
+      by_cluster: Array<{
         cluster_label: string;
         anchor_time: string;
         total: number;
         taken: number;
-      }>(
-        `SELECT
-           COALESCE(ic.label, 'Horario Dedicado') AS cluster_label,
-           COALESCE(ic.anchor_time::text, '00:00') AS anchor_time,
-           COUNT(*)::int AS total,
-           COUNT(*) FILTER (WHERE il.status = 'TAKEN')::int AS taken
-         FROM intake_logs il
-         LEFT JOIN intake_clusters ic ON ic.id = il.cluster_id
-         WHERE il.scheduled_for >= NOW() - INTERVAL '7 days'
-         GROUP BY ic.label, ic.anchor_time
-         ORDER BY anchor_time ASC`
-      ),
-      query<{
+      }>;
+      by_med: Array<{
         med_name: string;
         total: number;
         taken: number;
         pending_or_missed: number;
-      }>(
-        `SELECT
-           m.name AS med_name,
-           COUNT(*)::int AS total,
-           COUNT(*) FILTER (WHERE il.status = 'TAKEN')::int AS taken,
-           COUNT(*) FILTER (WHERE il.status IN ('PENDING', 'SKIPPED'))::int AS pending_or_missed
-         FROM intake_logs il
-         JOIN medications m ON m.id = il.medication_id
-         WHERE il.scheduled_for >= NOW() - INTERVAL '7 days'
-         GROUP BY m.name
-         ORDER BY (COUNT(*) FILTER (WHERE il.status = 'TAKEN'))::float / GREATEST(1, COUNT(*)) ASC, m.name ASC`
-      ),
-      query<{
+      }>;
+      patient_changes: Array<{
         med_name: string;
         version_number: number;
         change_action: string;
         change_summary: string;
         reviewed_by_admin: boolean;
-      }>(
-        `SELECT
+      }>;
+      low_stock: Array<{
+        name: string;
+        current_stock: number | null;
+        presentation: string;
+        days_of_supply_remaining: number | null;
+      }>;
+      events: Array<{
+        title: string;
+        event_datetime_local: string;
+        date_is_estimated: boolean;
+      }>;
+    };
+
+    const reportRes = await query<{ payload: WeeklyPayload | string }>(
+      `WITH
+       logs_7d AS (
+         SELECT il.status, il.cluster_id, il.medication_id
+         FROM intake_logs il
+         WHERE il.scheduled_for >= NOW() - INTERVAL '7 days'
+       ),
+       global_cte AS (
+         SELECT
+           COUNT(*)::int AS total,
+           COUNT(*) FILTER (WHERE status = 'TAKEN')::int AS taken,
+           COUNT(*) FILTER (WHERE status = 'DELAYED')::int AS delayed,
+           COUNT(*) FILTER (WHERE status = 'SKIPPED')::int AS skipped,
+           COUNT(*) FILTER (WHERE status = 'PENDING')::int AS pending
+         FROM logs_7d
+       ),
+       by_cluster_cte AS (
+         SELECT
+           COALESCE(ic.label, 'Horario Dedicado') AS cluster_label,
+           COALESCE(ic.anchor_time::text, '00:00') AS anchor_time,
+           COUNT(*)::int AS total,
+           COUNT(*) FILTER (WHERE l.status = 'TAKEN')::int AS taken
+         FROM logs_7d l
+         LEFT JOIN intake_clusters ic ON ic.id = l.cluster_id
+         GROUP BY ic.label, ic.anchor_time
+         ORDER BY anchor_time ASC
+       ),
+       by_med_cte AS (
+         SELECT
+           m.name AS med_name,
+           COUNT(*)::int AS total,
+           COUNT(*) FILTER (WHERE l.status = 'TAKEN')::int AS taken,
+           COUNT(*) FILTER (WHERE l.status IN ('PENDING', 'SKIPPED'))::int AS pending_or_missed
+         FROM logs_7d l
+         JOIN medications m ON m.id = l.medication_id
+         GROUP BY m.name
+         ORDER BY (COUNT(*) FILTER (WHERE l.status = 'TAKEN'))::float / GREATEST(1, COUNT(*)) ASC, m.name ASC
+       ),
+       patient_changes_cte AS (
+         SELECT
            m.name AS med_name,
            mv.version_number,
            mv.change_action,
@@ -963,15 +1120,10 @@ export class TelegramNotificationService {
          WHERE mv.created_at >= NOW() - INTERVAL '7 days'
            AND mv.changed_by_role = 'PATIENT'
          ORDER BY mv.created_at DESC
-         LIMIT 10`
-      ),
-      query<{
-        name: string;
-        current_stock: number | null;
-        presentation: string;
-        days_of_supply_remaining: number | null;
-      }>(
-        `SELECT
+         LIMIT 10
+       ),
+       low_stock_cte AS (
+         SELECT
            name,
            current_stock::float8 AS current_stock,
            presentation,
@@ -982,21 +1134,47 @@ export class TelegramNotificationService {
              (days_of_supply_remaining IS NOT NULL AND days_of_supply_remaining <= 7)
              OR current_stock IS NULL
            )
-         ORDER BY days_of_supply_remaining ASC NULLS LAST, name ASC`
-      ),
-      query<{
-        title: string;
-        event_datetime: string;
-        date_is_estimated: boolean;
-      }>(
-        `SELECT title, event_datetime::text AS event_datetime, date_is_estimated
+         ORDER BY days_of_supply_remaining ASC NULLS LAST, name ASC
+       ),
+       events_cte AS (
+         SELECT
+           title,
+           TO_CHAR(event_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') AS event_datetime_local,
+           date_is_estimated
          FROM clinical_events
          WHERE is_completed = FALSE
            AND event_datetime <= NOW() + INTERVAL '14 days'
          ORDER BY event_datetime ASC
-         LIMIT 8`
-      ),
-    ]);
+         LIMIT 8
+       )
+       SELECT json_build_object(
+         'global', (SELECT row_to_json(global_cte) FROM global_cte),
+         'by_cluster', COALESCE((SELECT json_agg(row_to_json(by_cluster_cte)) FROM by_cluster_cte), '[]'::json),
+         'by_med', COALESCE((SELECT json_agg(row_to_json(by_med_cte)) FROM by_med_cte), '[]'::json),
+         'patient_changes', COALESCE((SELECT json_agg(row_to_json(patient_changes_cte)) FROM patient_changes_cte), '[]'::json),
+         'low_stock', COALESCE((SELECT json_agg(row_to_json(low_stock_cte)) FROM low_stock_cte), '[]'::json),
+         'events', COALESCE((SELECT json_agg(row_to_json(events_cte)) FROM events_cte), '[]'::json)
+       ) AS payload`
+    );
+
+    const rawPayload = reportRes.rows[0]?.payload;
+    const payload: WeeklyPayload =
+      typeof rawPayload === "string"
+        ? (JSON.parse(rawPayload) as WeeklyPayload)
+        : rawPayload ?? {
+            global: { total: 0, taken: 0, delayed: 0, skipped: 0, pending: 0 },
+            by_cluster: [],
+            by_med: [],
+            patient_changes: [],
+            low_stock: [],
+            events: [],
+          };
+    const globalRes = { rows: [payload.global] };
+    const byClusterRes = { rows: payload.by_cluster ?? [] };
+    const byMedRes = { rows: payload.by_med ?? [] };
+    const patientChangesRes = { rows: payload.patient_changes ?? [] };
+    const lowStockRes = { rows: payload.low_stock ?? [] };
+    const eventsRes = { rows: payload.events ?? [] };
 
     const g = globalRes.rows[0] ?? {
       total: 0,
@@ -1071,7 +1249,7 @@ export class TelegramNotificationService {
       lines.push("<code>[SIN EVENTOS] Sin citas programadas en los proximos 14 dias.</code>");
     } else {
       for (const ev of eventsRes.rows) {
-        const dt = ev.event_datetime.slice(0, 16).replace("T", " ");
+        const dt = ev.event_datetime_local;
         const flag = ev.date_is_estimated ? "[ESTIMADA]" : "[OFICIAL]";
         lines.push(
           `- <code>${flag}</code> <b>${escapeHtml(ev.title)}</b> | ${escapeHtml(dt)}`
@@ -1130,22 +1308,284 @@ export class TelegramNotificationService {
     return lines.join("\n");
   }
 
+  static async dispatchDueQueueOnly(): Promise<{
+    dispatched: number;
+    failed: number;
+    mode: "LIVE_TELEGRAM" | "SIMULATED_LOCAL";
+    errors: Array<{ id: string; title: string; error: string }>;
+  }> {
+    const botToken = getBotToken();
+    const mode: "LIVE_TELEGRAM" | "SIMULATED_LOCAL" = botToken
+      ? "LIVE_TELEGRAM"
+      : "SIMULATED_LOCAL";
+
+    const dueRes = await query<{ has_due_queue: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1
+         FROM notification_queue nq
+         WHERE nq.status = 'QUEUED'
+           AND nq.trigger_at <= NOW()
+           AND nq.retry_count < 5
+           AND (nq.locked_until IS NULL OR nq.locked_until < NOW())
+       ) AS has_due_queue`
+    );
+    if (!dueRes.rows[0]?.has_due_queue) {
+      return { dispatched: 0, failed: 0, mode, errors: [] };
+    }
+
+    return this.claimAndDispatchDueQueue(botToken, mode, []);
+  }
+
   static async dispatchQueuedNotifications(): Promise<{
     dispatched: number;
     failed: number;
     mode: "LIVE_TELEGRAM" | "SIMULATED_LOCAL";
     errors: Array<{ id: string; title: string; error: string }>;
   }> {
-    // Evaluar primero bloques no marcados como tomados y calendario de reporte semanal
-    await this.evaluateMissedBlockAlerts().catch(() => {});
-    await this.evaluateWeeklyReportSchedule().catch(() => {});
-
+    const preflightErrors: Array<{ id: string; title: string; error: string }> =
+      [];
+    const now = new Date();
+    const cdmxParts = getClinicalDateParts("America/Mexico_City", now);
+    const todayStr = cdmxParts.dateStr;
+    const weeklyKeyCdmx = `WEEKLY_REPORT_${cdmxParts.isoWeekKey}`;
     const botToken = getBotToken();
     const mode: "LIVE_TELEGRAM" | "SIMULATED_LOCAL" = botToken
       ? "LIVE_TELEGRAM"
       : "SIMULATED_LOCAL";
 
-    return withTransaction(async (tx) => {
+    type PreflightRow = AlertMonitoringSettings & {
+      has_active_schedules: boolean;
+      has_today_logs: boolean;
+      has_today_med_notifs: boolean;
+      has_weekly_report: boolean;
+      has_due_queue: boolean;
+      earliest_pending_anchor_mins: number | null;
+    };
+
+    let preflight: PreflightRow | null = null;
+    try {
+      const preflightRes = await query<PreflightRow>(
+        `SELECT
+           ams.id,
+           ams.timezone,
+           ams.missed_block_grace_mins,
+           ams.missed_block_alerts_enabled,
+           ams.weekly_report_enabled,
+           ams.weekly_report_day,
+           ams.weekly_report_hour,
+           ams.notify_admin_on_patient_change,
+           ams.updated_at,
+           EXISTS (
+             SELECT 1
+             FROM medication_schedules ms
+             JOIN medications m ON m.id = ms.medication_id
+             WHERE ms.is_active = TRUE AND m.is_active = TRUE
+           ) AS has_active_schedules,
+           EXISTS (
+             SELECT 1
+             FROM intake_logs il
+             JOIN medications m ON m.id = il.medication_id
+             WHERE il.scheduled_date_local = $1::date
+               AND m.is_active = TRUE
+           ) AS has_today_logs,
+           EXISTS (
+             SELECT 1
+             FROM notification_queue nq
+             WHERE nq.source_type = 'MEDICATION_INTAKE'
+               AND (nq.trigger_at AT TIME ZONE 'America/Mexico_City')::date = $1::date
+           ) AS has_today_med_notifs,
+           EXISTS (
+             SELECT 1
+             FROM notification_queue nq
+             WHERE nq.idempotency_key = $2
+           ) AS has_weekly_report,
+           EXISTS (
+             SELECT 1
+             FROM notification_queue nq
+             WHERE nq.status = 'QUEUED'
+               AND nq.trigger_at <= NOW()
+               AND nq.retry_count < 5
+               AND (nq.locked_until IS NULL OR nq.locked_until < NOW())
+           ) AS has_due_queue,
+           (
+             SELECT MIN(
+               EXTRACT(HOUR FROM COALESCE(
+                 ic.anchor_time,
+                 ms.effective_clustered_time,
+                 (il.scheduled_for AT TIME ZONE ams.timezone)::time
+               ))::int * 60 +
+               EXTRACT(MINUTE FROM COALESCE(
+                 ic.anchor_time,
+                 ms.effective_clustered_time,
+                 (il.scheduled_for AT TIME ZONE ams.timezone)::time
+               ))::int
+             )
+             FROM intake_logs il
+             JOIN medications m ON m.id = il.medication_id
+             LEFT JOIN intake_clusters ic ON ic.id = il.cluster_id AND ic.is_active = TRUE
+             LEFT JOIN medication_schedules ms ON ms.id = il.schedule_id
+             WHERE il.scheduled_date_local = $1::date
+               AND il.status = 'PENDING'
+               AND m.is_active = TRUE
+               AND (il.cluster_id IS NULL OR ic.id IS NOT NULL)
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM notification_queue mq
+                 WHERE mq.idempotency_key = CASE
+                   WHEN ic.id IS NOT NULL THEN 'MISSED_CLUSTER_' || ic.id::text || '_' || $1::text
+                   ELSE 'MISSED_LOG_' || il.id::text || '_' || $1::text
+                 END
+               )
+           ) AS earliest_pending_anchor_mins
+         FROM alert_monitoring_settings ams
+         WHERE ams.id = 1
+         LIMIT 1`,
+        [todayStr, weeklyKeyCdmx]
+      );
+      preflight = preflightRes.rows[0] ?? null;
+    } catch (err) {
+      preflightErrors.push({
+        id: "PREFLIGHT_DAILY_GEN",
+        title: "Preflight de cola y monitoreo",
+        error: redactTelegramToken(
+          err instanceof Error ? err.message : "Error desconocido"
+        ),
+      });
+    }
+
+    const settings: AlertMonitoringSettings = preflight
+      ? {
+          id: preflight.id,
+          timezone: preflight.timezone,
+          missed_block_grace_mins: preflight.missed_block_grace_mins,
+          missed_block_alerts_enabled: preflight.missed_block_alerts_enabled,
+          weekly_report_enabled: preflight.weekly_report_enabled,
+          weekly_report_day: preflight.weekly_report_day,
+          weekly_report_hour: preflight.weekly_report_hour,
+          notify_admin_on_patient_change:
+            preflight.notify_admin_on_patient_change,
+          updated_at: preflight.updated_at,
+        }
+      : DEFAULT_MONITORING_SETTINGS;
+
+    let mayHaveEnqueued = preflight === null;
+    let ranDailyGeneration = false;
+
+    const shouldGenerateDaily =
+      !preflight ||
+      (preflight.has_active_schedules &&
+        !(preflight.has_today_logs && preflight.has_today_med_notifs));
+
+    if (shouldGenerateDaily) {
+      ranDailyGeneration = true;
+      try {
+        const { DoseClusteringService } = await import(
+          "./dose-clustering.service"
+        );
+        const genRes =
+          await DoseClusteringService.generateDailyIntakeLogsAndAlerts(
+            todayStr
+          );
+        if (genRes.queuedNotifications > 0 || genRes.createdLogs > 0) {
+          mayHaveEnqueued = true;
+        }
+      } catch (err) {
+        preflightErrors.push({
+          id: "PREFLIGHT_DAILY_GEN",
+          title: "Generacion autonoma diaria de tomas",
+          error: redactTelegramToken(
+            err instanceof Error ? err.message : "Error desconocido"
+          ),
+        });
+      }
+    }
+
+    const tz = settings.timezone || "America/Mexico_City";
+    const tzParts =
+      tz === "America/Mexico_City"
+        ? cdmxParts
+        : getClinicalDateParts(tz, now);
+
+    const isDefaultCdmx = tz === "America/Mexico_City";
+    const shouldCheckMissed =
+      settings.missed_block_alerts_enabled &&
+      (!preflight ||
+        ranDailyGeneration ||
+        !isDefaultCdmx ||
+        (preflight.earliest_pending_anchor_mins !== null &&
+          tzParts.totalMinutes >=
+            preflight.earliest_pending_anchor_mins +
+              settings.missed_block_grace_mins));
+
+    if (shouldCheckMissed) {
+      try {
+        const missedRes = await this.evaluateMissedBlockAlerts(now, {
+          preloadedSettings: settings,
+        });
+        if (missedRes.queued > 0) {
+          mayHaveEnqueued = true;
+        }
+      } catch (err) {
+        preflightErrors.push({
+          id: "PREFLIGHT_MISSED_BLOCKS",
+          title: "Evaluacion de bloques atrasados",
+          error: redactTelegramToken(
+            err instanceof Error ? err.message : "Error desconocido"
+          ),
+        });
+      }
+    }
+
+    const shouldCheckWeekly =
+      settings.weekly_report_enabled &&
+      tzParts.dayOfWeek === settings.weekly_report_day &&
+      tzParts.hour >= settings.weekly_report_hour &&
+      (!preflight || !isDefaultCdmx || !preflight.has_weekly_report);
+
+    if (shouldCheckWeekly) {
+      try {
+        const weeklyRes = await this.evaluateWeeklyReportSchedule(now, false, {
+          preloadedSettings: settings,
+          skipExistingCheck: Boolean(preflight && isDefaultCdmx),
+        });
+        if (weeklyRes.queued) {
+          mayHaveEnqueued = true;
+        }
+      } catch (err) {
+        preflightErrors.push({
+          id: "PREFLIGHT_WEEKLY_REPORT",
+          title: "Programacion de reporte semanal",
+          error: redactTelegramToken(
+            err instanceof Error ? err.message : "Error desconocido"
+          ),
+        });
+      }
+    }
+
+    if (preflight && !preflight.has_due_queue && !mayHaveEnqueued) {
+      return {
+        dispatched: 0,
+        failed: preflightErrors.length,
+        mode,
+        errors: preflightErrors,
+      };
+    }
+
+    return this.claimAndDispatchDueQueue(botToken, mode, preflightErrors);
+  }
+
+  private static async claimAndDispatchDueQueue(
+    botToken: string | null,
+    mode: "LIVE_TELEGRAM" | "SIMULATED_LOCAL",
+    preflightErrors: Array<{ id: string; title: string; error: string }>
+  ): Promise<{
+    dispatched: number;
+    failed: number;
+    mode: "LIVE_TELEGRAM" | "SIMULATED_LOCAL";
+    errors: Array<{ id: string; title: string; error: string }>;
+  }> {
+    // Fase A (transaccion corta): reclamar hasta 10 filas vencidas con lease de 90s
+    const claimedRows = await withTransaction(async (tx) => {
       const queueRes = await tx.query<QueuedNotificationRow>(
         `SELECT *,
            (trigger_at AT TIME ZONE 'America/Mexico_City')::date::text AS trigger_date_local
@@ -1153,54 +1593,180 @@ export class TelegramNotificationService {
          WHERE status = 'QUEUED'
            AND trigger_at <= NOW()
            AND retry_count < 5
+           AND (locked_until IS NULL OR locked_until < NOW())
          ORDER BY trigger_at ASC
-         LIMIT 50
+         LIMIT 10
          FOR UPDATE SKIP LOCKED`
       );
 
       if (queueRes.rows.length === 0) {
-        return { dispatched: 0, failed: 0, mode, errors: [] };
+        return [];
       }
 
-      const recipientsRes = await tx.query<TelegramRecipientRow>(
-        `SELECT *
-         FROM telegram_recipients
-         WHERE is_active = TRUE
-         ORDER BY created_at ASC`
+      const claimedIds = queueRes.rows.map((r) => r.id);
+      await tx.query(
+        `UPDATE notification_queue
+         SET locked_until = NOW() + INTERVAL '90 seconds'
+         WHERE id = ANY($1::uuid[])`,
+        [claimedIds]
       );
-      const activeRecipients = recipientsRes.rows;
 
-      let dispatched = 0;
-      let failed = 0;
-      let simOffset = 0;
-      const failureDetails: Array<{ id: string; title: string; error: string }> = [];
+      return queueRes.rows;
+    });
 
-      for (const notif of queueRes.rows) {
-        let htmlBody =
-          notif.source_type === "WEEKLY_REPORT" ||
-          notif.source_type === "MISSED_INTAKE_ALERT" ||
-          notif.source_type === "PATIENT_CHANGE_ALERT"
-            ? notif.message
-            : `<b>${escapeHtml(notif.title)}</b>\n${notif.message}`;
-        let replyMarkup: InlineKeyboardMarkup;
-        let updatedMessageText: string | null = null;
+    if (claimedRows.length === 0) {
+      return {
+        dispatched: 0,
+        failed: preflightErrors.length,
+        mode,
+        errors: preflightErrors,
+      };
+    }
 
-        if (notif.source_type === "MEDICATION_INTAKE") {
+    const recipientsRes = await query<TelegramRecipientRow>(
+      `SELECT *
+       FROM telegram_recipients
+       WHERE is_active = TRUE
+       ORDER BY created_at ASC`
+    );
+    const activeRecipients = recipientsRes.rows;
+
+    let dispatched = 0;
+    let failed = preflightErrors.length;
+    let simOffset = 0;
+    const failureDetails: Array<{ id: string; title: string; error: string }> = [
+      ...preflightErrors,
+    ];
+    const deadlineMs = Date.now() + 6500;
+
+    // Fase B (fuera de transaccion): envio HTTP con timeout 4s y persistencia inmediata por fila
+    for (let idx = 0; idx < claimedRows.length; idx += 1) {
+      if (idx > 0 && Date.now() >= deadlineMs) {
+        const remainingIds = claimedRows.slice(idx).map((r) => r.id);
+        await query(
+          `UPDATE notification_queue
+           SET locked_until = NULL
+           WHERE id = ANY($1::uuid[])`,
+          [remainingIds]
+        ).catch(() => {});
+        break;
+      }
+
+      const notif = claimedRows[idx];
+      let htmlBody =
+        notif.source_type === "WEEKLY_REPORT" ||
+        notif.source_type === "MISSED_INTAKE_ALERT" ||
+        notif.source_type === "PATIENT_CHANGE_ALERT"
+          ? notif.message
+          : `<b>${escapeHtml(notif.title)}</b>\n${notif.message}`;
+      let replyMarkup: InlineKeyboardMarkup;
+      let updatedMessageText: string | null = null;
+
+      if (notif.source_type === "MEDICATION_INTAKE") {
+        const isSingleLogNotif =
+          notif.idempotency_key.startsWith("LOG_") ||
+          Boolean(notif.callback_action_payload?.startsWith("ack_log:"));
+
+        if (isSingleLogNotif) {
+          const singleRes = await query<{
+            intake_log_id: string;
+            status: IntakeStatus;
+            med_name: string;
+            quantity_deducted: number;
+            presentation: string;
+            intake_rule: IntakeConstraint;
+            effective_time: string;
+          }>(
+            `SELECT
+               il.id AS intake_log_id,
+               il.status,
+               m.name AS med_name,
+               il.quantity_deducted::float8 AS quantity_deducted,
+               m.presentation,
+               m.intake_rule,
+               COALESCE(
+                 ms.effective_clustered_time::text,
+                 (il.scheduled_for AT TIME ZONE 'America/Mexico_City')::time::text
+               ) AS effective_time
+             FROM intake_logs il
+             JOIN medications m ON m.id = il.medication_id
+             LEFT JOIN medication_schedules ms ON ms.id = il.schedule_id
+             WHERE il.id = $1::uuid
+               AND m.is_active = TRUE
+             LIMIT 1`,
+            [notif.source_id]
+          );
+          const singleRow = singleRes.rows[0];
+          if (!singleRow || singleRow.status !== "PENDING") {
+            await query(
+              `UPDATE notification_queue
+               SET status = 'ACKNOWLEDGED',
+                   acknowledged_at = COALESCE(acknowledged_at, NOW()),
+                   acknowledged_by_chat_id = COALESCE(acknowledged_by_chat_id, 'SYSTEM_ALREADY_TAKEN'),
+                   locked_until = NULL
+               WHERE id = $1`,
+              [notif.id]
+            );
+            continue;
+          }
+
+          const hhmm = singleRow.effective_time.slice(0, 5);
+          htmlBody = this.formatClusterStateHtml(
+            "Toma en Horario Dedicado",
+            hhmm,
+            [
+              {
+                name: singleRow.med_name,
+                dose: `${singleRow.quantity_deducted} ${singleRow.presentation}`,
+                ruleLabel: INTAKE_RULE_LABEL[singleRow.intake_rule],
+                status: singleRow.status,
+              },
+            ],
+            "PENDIENTE DE CONFIRMACION"
+          );
+          updatedMessageText = htmlBody;
+          replyMarkup = {
+            inline_keyboard: [
+              [
+                {
+                  text: `[ Tomar: ${singleRow.med_name.slice(0, 28)} ]`,
+                  callback_data: truncateCallbackData(
+                    `ack_log:${singleRow.intake_log_id}`
+                  ),
+                },
+              ],
+              [
+                {
+                  text: "[ Posponer 15 min ]",
+                  callback_data: truncateCallbackData(`snooze:${notif.id}:15`),
+                },
+              ],
+            ],
+          };
+        } else {
+          const payloadDateMatch =
+            notif.callback_action_payload?.match(
+              /^ack_cluster:[0-9a-f-]+:(\d{4}-\d{2}-\d{2})$/i
+            ) ??
+            notif.idempotency_key.match(
+              /^CLUSTER_[0-9a-f-]+_(\d{4}-\d{2}-\d{2})$/i
+            );
           const triggerDate =
+            payloadDateMatch?.[1] ||
             notif.trigger_date_local ||
             getClinicalDateParts("America/Mexico_City").dateStr;
           const clusterState = await this.getClusterStateForDate(
             notif.source_id,
-            triggerDate,
-            tx
+            triggerDate
           );
 
           if (!clusterState || clusterState.pendingItems.length === 0) {
-            await tx.query(
+            await query(
               `UPDATE notification_queue
                SET status = 'ACKNOWLEDGED',
                    acknowledged_at = COALESCE(acknowledged_at, NOW()),
-                   acknowledged_by_chat_id = COALESCE(acknowledged_by_chat_id, 'SYSTEM_ALREADY_TAKEN')
+                   acknowledged_by_chat_id = COALESCE(acknowledged_by_chat_id, 'SYSTEM_ALREADY_TAKEN'),
+                   locked_until = NULL
                WHERE id = $1`,
               [notif.id]
             );
@@ -1225,140 +1791,151 @@ export class TelegramNotificationService {
             triggerDate,
             clusterState.pendingItems
           );
-        } else if (notif.source_type === "RESTOCK_ALERT") {
-          const medRes = await tx.query<{ units_per_package: number }>(
-            `SELECT units_per_package::float8 AS units_per_package
-             FROM medications
-             WHERE id = $1::uuid`,
-            [notif.source_id]
-          );
-          const unitsPerPackage = Number(
-            medRes.rows[0]?.units_per_package ?? 30
-          );
-          replyMarkup = this.buildRestockInlineKeyboard(
-            notif.source_id,
-            unitsPerPackage
-          );
-        } else {
-          replyMarkup = this.buildInlineKeyboard(notif);
         }
-
-        const targets = activeRecipients.filter((r) =>
-          recipientMatchesSourceType(r, notif.source_type)
+      } else if (notif.source_type === "RESTOCK_ALERT") {
+        const medRes = await query<{ units_per_package: number }>(
+          `SELECT units_per_package::float8 AS units_per_package
+           FROM medications
+           WHERE id = $1::uuid`,
+          [notif.source_id]
         );
+        const unitsPerPackage = Number(
+          medRes.rows[0]?.units_per_package ?? 30
+        );
+        replyMarkup = this.buildRestockInlineKeyboard(
+          notif.source_id,
+          unitsPerPackage
+        );
+      } else {
+        replyMarkup = this.buildInlineKeyboard(notif);
+      }
 
-        if (targets.length === 0) {
-          const noTargetErr = `Sin destinatarios activos habilitados para ${notif.source_type}.`;
-          await tx.query(
-            `UPDATE notification_queue
-             SET retry_count = retry_count + 1,
-                 last_error = $2
-             WHERE id = $1`,
-            [notif.id, noTargetErr]
-          );
-          failureDetails.push({
-            id: notif.id,
-            title: notif.title,
-            error: noTargetErr,
-          });
-          failed += 1;
-          continue;
-        }
+      const targets = activeRecipients.filter((r) =>
+        recipientMatchesSourceType(r, notif.source_type)
+      );
 
-        const delivered: DeliveredMessageRef[] = [];
-        const errors: string[] = [];
+      if (targets.length === 0) {
+        const noTargetErr = `Sin destinatarios activos habilitados para ${notif.source_type}.`;
+        await query(
+          `UPDATE notification_queue
+           SET retry_count = retry_count + 1,
+               last_error = $2,
+               locked_until = NULL
+           WHERE id = $1`,
+          [notif.id, noTargetErr]
+        );
+        failureDetails.push({
+          id: notif.id,
+          title: notif.title,
+          error: noTargetErr,
+        });
+        failed += 1;
+        continue;
+      }
 
-        for (const recipient of targets) {
-          if (botToken) {
-            try {
-              const resp = await callTelegramApi<{ message_id: number }>(
-                botToken,
-                "sendMessage",
-                {
-                  chat_id: recipient.telegram_chat_id,
-                  text: htmlBody,
-                  parse_mode: "HTML",
-                  reply_markup: replyMarkup,
-                }
-              );
-              if (resp.result?.message_id !== undefined) {
-                delivered.push({
-                  chat_id: recipient.telegram_chat_id,
-                  message_id: resp.result.message_id,
-                });
+      const delivered: DeliveredMessageRef[] = [];
+      const errors: string[] = [];
+
+      const clampedBody = clampTelegramHtml(htmlBody, 4096);
+
+      for (const recipient of targets) {
+        if (botToken) {
+          try {
+            const resp = await callTelegramApi<{ message_id: number }>(
+              botToken,
+              "sendMessage",
+              {
+                chat_id: recipient.telegram_chat_id,
+                text: clampedBody,
+                parse_mode: "HTML",
+                reply_markup: replyMarkup,
               }
-            } catch (err) {
-              const detail =
-                err instanceof Error ? err.message : "Error desconocido";
-              errors.push(`${recipient.telegram_chat_id}: ${detail}`);
+            );
+            if (resp.result?.message_id !== undefined) {
+              delivered.push({
+                chat_id: recipient.telegram_chat_id,
+                message_id: resp.result.message_id,
+              });
             }
-          } else {
-            delivered.push({
-              chat_id: recipient.telegram_chat_id,
-              message_id: Math.floor(Date.now() / 1000) + simOffset,
-              simulated: true,
-            });
-            simOffset += 1;
+          } catch (err) {
+            const detail =
+              err instanceof Error
+                ? redactTelegramToken(err.message)
+                : "Error desconocido";
+            errors.push(`${recipient.telegram_chat_id}: ${detail}`);
           }
-        }
-
-        if (delivered.length > 0) {
-          const existingRefs = parseDeliveredMessageRefs(
-            notif.telegram_message_ids
-          );
-          const mergedRefs = mergeDeliveredMessageRefs(existingRefs, delivered);
-          const partialErr = errors.length > 0 ? errors.join(" | ") : null;
-
-          await tx.query(
-            `UPDATE notification_queue
-             SET telegram_message_ids = $2::jsonb,
-                 status = 'SENT',
-                 sent_at = NOW(),
-                 last_error = $3,
-                 message = COALESCE($4, message)
-             WHERE id = $1`,
-            [
-              notif.id,
-              JSON.stringify(mergedRefs),
-              partialErr,
-              updatedMessageText,
-            ]
-          );
-          if (partialErr) {
-            failureDetails.push({
-              id: notif.id,
-              title: notif.title,
-              error: `Envio parcial con errores: ${partialErr}`,
-            });
-          }
-          dispatched += 1;
         } else {
-          const fullErr = errors.join(" | ") || "Fallo al enviar notificacion.";
-          await tx.query(
-            `UPDATE notification_queue
-             SET retry_count = retry_count + 1,
-                 last_error = $2
-             WHERE id = $1`,
-            [notif.id, fullErr]
-          );
-          failureDetails.push({
-            id: notif.id,
-            title: notif.title,
-            error: fullErr,
+          delivered.push({
+            chat_id: recipient.telegram_chat_id,
+            message_id: Math.floor(Date.now() / 1000) + simOffset,
+            simulated: true,
           });
-          failed += 1;
+          simOffset += 1;
         }
       }
 
-      return { dispatched, failed, mode, errors: failureDetails };
-    });
+      if (delivered.length > 0) {
+        const existingRefs = parseDeliveredMessageRefs(
+          notif.telegram_message_ids
+        );
+        const mergedRefs = mergeDeliveredMessageRefs(existingRefs, delivered);
+        const partialErr = errors.length > 0 ? errors.join(" | ") : null;
+
+        await query(
+          `UPDATE notification_queue
+           SET telegram_message_ids = $2::jsonb,
+               status = 'SENT',
+               sent_at = NOW(),
+               last_error = $3,
+               message = COALESCE($4, message),
+               locked_until = NULL
+           WHERE id = $1`,
+          [
+            notif.id,
+            JSON.stringify(mergedRefs),
+            partialErr,
+            updatedMessageText,
+          ]
+        );
+        if (partialErr) {
+          failureDetails.push({
+            id: notif.id,
+            title: notif.title,
+            error: `Envio parcial con errores: ${partialErr}`,
+          });
+        }
+        dispatched += 1;
+      } else {
+        const fullErr = errors.join(" | ") || "Fallo al enviar notificacion.";
+        await query(
+          `UPDATE notification_queue
+           SET retry_count = retry_count + 1,
+               last_error = $2,
+               locked_until = NULL
+           WHERE id = $1`,
+          [notif.id, fullErr]
+        );
+        failureDetails.push({
+          id: notif.id,
+          title: notif.title,
+          error: fullErr,
+        });
+        failed += 1;
+      }
+    }
+
+    return { dispatched, failed, mode, errors: failureDetails };
   }
 
   static async generateEstadoHtml(): Promise<string> {
     const todayStr = getClinicalDateParts("America/Mexico_City").dateStr;
+    const { DoseClusteringService } = await import(
+      "./dose-clustering.service"
+    );
+    await DoseClusteringService.generateDailyIntakeLogsAndAlerts(todayStr);
 
-    const [pendingRes, lowStockRes, pendingDataRes, eventsRes, topicsRes] = await Promise.all([
-      query<{
+    type EstadoPayload = {
+      pending: Array<{
         cluster_id: string | null;
         cluster_label: string | null;
         anchor_time: string | null;
@@ -1366,8 +1943,38 @@ export class TelegramNotificationService {
         quantity_deducted: number;
         presentation: string;
         intake_rule: IntakeConstraint;
-      }>(
-        `SELECT
+      }>;
+      low_stock: Array<{
+        name: string;
+        current_stock: number;
+        presentation: string;
+        days_of_supply_remaining: number;
+      }>;
+      pending_data: Array<{
+        name: string;
+        current_stock: number | null;
+        package_price: number | null;
+        units_per_package: number | null;
+      }>;
+      events: Array<{
+        title: string;
+        category: EventCategory;
+        event_datetime_local: string;
+        specialist_or_center: string | null;
+      }>;
+      topics: Array<{
+        title: string;
+        status: TaskStatus;
+        priority: number;
+        progress_percentage: number;
+        deadline_local: string;
+      }>;
+    };
+
+    const estadoRes = await query<{ payload: EstadoPayload | string }>(
+      `WITH
+       pending_cte AS (
+         SELECT
            il.cluster_id,
            ic.label AS cluster_label,
            COALESCE(ic.anchor_time::text, (il.scheduled_for AT TIME ZONE 'America/Mexico_City')::time::text) AS anchor_time,
@@ -1378,19 +1985,13 @@ export class TelegramNotificationService {
          FROM intake_logs il
          JOIN medications m ON m.id = il.medication_id
          LEFT JOIN intake_clusters ic ON ic.id = il.cluster_id
-         WHERE (il.scheduled_for AT TIME ZONE 'America/Mexico_City')::date = $1::date
+         WHERE il.scheduled_date_local = $1::date
            AND il.status = 'PENDING'
            AND m.is_active = TRUE
-         ORDER BY anchor_time ASC, m.name ASC`,
-        [todayStr]
-      ),
-      query<{
-        name: string;
-        current_stock: number;
-        presentation: string;
-        days_of_supply_remaining: number;
-      }>(
-        `SELECT
+         ORDER BY anchor_time ASC, m.name ASC
+       ),
+       low_stock_cte AS (
+         SELECT
            name,
            current_stock::float8 AS current_stock,
            presentation,
@@ -1399,15 +2000,10 @@ export class TelegramNotificationService {
          WHERE is_active = TRUE
            AND days_of_supply_remaining IS NOT NULL
            AND days_of_supply_remaining <= 7
-         ORDER BY days_of_supply_remaining ASC, name ASC`
-      ),
-      query<{
-        name: string;
-        current_stock: number | null;
-        package_price: number | null;
-        units_per_package: number | null;
-      }>(
-        `SELECT
+         ORDER BY days_of_supply_remaining ASC, name ASC
+       ),
+       pending_data_cte AS (
+         SELECT
            name,
            current_stock::float8 AS current_stock,
            package_price::float8 AS package_price,
@@ -1415,34 +2011,57 @@ export class TelegramNotificationService {
          FROM medications
          WHERE is_active = TRUE
            AND (current_stock IS NULL OR package_price IS NULL OR units_per_package IS NULL)
-         ORDER BY name ASC`
-      ),
-      query<{
-        title: string;
-        category: EventCategory;
-        event_datetime: string;
-        specialist_or_center: string | null;
-      }>(
-        `SELECT title, category, event_datetime::text AS event_datetime, specialist_or_center
+         ORDER BY name ASC
+       ),
+       events_cte AS (
+         SELECT
+           title,
+           category,
+           TO_CHAR(event_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') AS event_datetime_local,
+           specialist_or_center
          FROM clinical_events
          WHERE is_completed = FALSE
          ORDER BY event_datetime ASC
-         LIMIT 5`
-      ),
-      query<{
-        title: string;
-        status: TaskStatus;
-        priority: number;
-        progress_percentage: number;
-        deadline_at: string;
-      }>(
-        `SELECT title, status, priority, progress_percentage, deadline_at::text AS deadline_at
+         LIMIT 5
+       ),
+       topics_cte AS (
+         SELECT
+           title,
+           status,
+           priority,
+           progress_percentage,
+           TO_CHAR(deadline_at AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD') AS deadline_local
          FROM follow_up_topics
          WHERE status != 'COMPLETED'
          ORDER BY priority ASC, deadline_at ASC
-         LIMIT 5`
-      ),
-    ]);
+         LIMIT 5
+       )
+       SELECT json_build_object(
+         'pending', COALESCE((SELECT json_agg(row_to_json(pending_cte)) FROM pending_cte), '[]'::json),
+         'low_stock', COALESCE((SELECT json_agg(row_to_json(low_stock_cte)) FROM low_stock_cte), '[]'::json),
+         'pending_data', COALESCE((SELECT json_agg(row_to_json(pending_data_cte)) FROM pending_data_cte), '[]'::json),
+         'events', COALESCE((SELECT json_agg(row_to_json(events_cte)) FROM events_cte), '[]'::json),
+         'topics', COALESCE((SELECT json_agg(row_to_json(topics_cte)) FROM topics_cte), '[]'::json)
+       ) AS payload`,
+      [todayStr]
+    );
+
+    const rawPayload = estadoRes.rows[0]?.payload;
+    const payload: EstadoPayload =
+      typeof rawPayload === "string"
+        ? (JSON.parse(rawPayload) as EstadoPayload)
+        : rawPayload ?? {
+            pending: [],
+            low_stock: [],
+            pending_data: [],
+            events: [],
+            topics: [],
+          };
+    const pendingRes = { rows: payload.pending ?? [] };
+    const lowStockRes = { rows: payload.low_stock ?? [] };
+    const pendingDataRes = { rows: payload.pending_data ?? [] };
+    const eventsRes = { rows: payload.events ?? [] };
+    const topicsRes = { rows: payload.topics ?? [] };
 
     const groupedBlocks = new Map<
       string,
@@ -1494,7 +2113,7 @@ export class TelegramNotificationService {
       lines.push("<code>[SIN EVENTOS] No hay eventos pendientes.</code>");
     } else {
       for (const evt of eventsRes.rows) {
-        const dt = evt.event_datetime.slice(0, 16).replace("T", " ");
+        const dt = evt.event_datetime_local;
         const spec = evt.specialist_or_center
           ? ` | ${escapeHtml(evt.specialist_or_center)}`
           : "";
@@ -1510,7 +2129,7 @@ export class TelegramNotificationService {
       lines.push("<code>[SIN TEMAS] No hay gestiones abiertas.</code>");
     } else {
       for (const topic of topicsRes.rows) {
-        const dl = topic.deadline_at.slice(0, 10);
+        const dl = topic.deadline_local;
         const prio = PRIORITY_TAG[topic.priority] ?? `[P${topic.priority}]`;
         lines.push(
           `<code>${escapeHtml(prio)}</code> <b>${escapeHtml(topic.title)}</b> | ${escapeHtml(TASK_STATUS_TAG[topic.status])} | ${topic.progress_percentage}% | Limite: ${escapeHtml(dl)}`
@@ -1706,13 +2325,26 @@ export class TelegramNotificationService {
   ): Promise<{
     ok: boolean;
     unauthorized?: boolean;
+    configMissing?: boolean;
     action?: string;
     message?: string;
     statusHtml?: string;
   }> {
+    const isSimulation = Boolean(options?.skipSecretCheck);
     const configuredSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
-    if (!options?.skipSecretCheck && configuredSecret) {
-      if (secretTokenHeader !== configuredSecret) {
+    if (!isSimulation) {
+      if (!configuredSecret) {
+        return {
+          ok: false,
+          unauthorized: true,
+          configMissing: true,
+          message: "Webhook secret not configured",
+        };
+      }
+      if (
+        !secretTokenHeader ||
+        !timingSafeEqualStrings(secretTokenHeader, configuredSecret)
+      ) {
         return {
           ok: false,
           unauthorized: true,
@@ -1721,34 +2353,40 @@ export class TelegramNotificationService {
       }
     }
 
-    const botToken = getBotToken();
+    const botToken = isSimulation ? null : getBotToken();
 
     if (update.callback_query) {
       const cq = update.callback_query;
       const data = (cq.data ?? "").trim();
       const fromId = String(cq.from.id);
-      const chatIdStr =
-        cq.message?.chat?.id !== undefined
-          ? String(cq.message.chat.id)
-          : fromId;
-      const senderRec =
-        (await this.resolveRecipientByChat(fromId)) ??
-        (chatIdStr !== fromId
-          ? await this.resolveRecipientByChat(chatIdStr)
-          : null);
-      const isSimulatedCallback = cq.id?.startsWith("sim_") ?? false;
+      const chatType = cq.message?.chat?.type;
+      const isSimulatedCallback =
+        isSimulation || (cq.id?.startsWith("sim_") ?? false);
 
       const answerSafe = async (text: string) => {
         if (!botToken || !cq.id || isSimulatedCallback) return;
         try {
           await callTelegramApi(botToken, "answerCallbackQuery", {
             callback_query_id: cq.id,
-            text,
+            text: text.slice(0, 200),
           });
         } catch {
           // No interrumpir confirmacion en DB
         }
       };
+
+      if (chatType && chatType !== "private") {
+        await answerSafe("[ACCESO RESTRINGIDO] Solo chats privados.");
+        return {
+          ok: true,
+          action: "unauthorized_chat",
+          message: "[ACCESO RESTRINGIDO] Chats grupales o canales no permitidos.",
+          statusHtml:
+            "<b>[ACCESO RESTRINGIDO]</b> Este bot opera unicamente en chats privados.",
+        };
+      }
+
+      const senderRec = await this.resolveRecipientByChat(fromId);
 
       if (!senderRec) {
         const restrictedHtml =
@@ -1922,6 +2560,19 @@ export class TelegramNotificationService {
         if (!logMeta.cluster_id) {
           const hhmm = formatLocalHHMM();
           const statusHtml = `<b>[TOMA INDIVIDUAL CONFIRMADA]</b>\n<code>[CONFIRMADO VIA TELEGRAM - ${hhmm}]</code>`;
+          await query(
+            `UPDATE notification_queue
+             SET status = 'ACKNOWLEDGED',
+                 acknowledged_at = NOW(),
+                 acknowledged_by_chat_id = $3
+             WHERE idempotency_key IN ($1, $2)
+               AND status != 'ACKNOWLEDGED'`,
+            [
+              `LOG_${intakeLogId}_${logMeta.date_str}`,
+              `MISSED_LOG_${intakeLogId}_${logMeta.date_str}`,
+              fromId,
+            ]
+          );
           await editCurrentMessageSafe(statusHtml, { inline_keyboard: [] });
           await answerSafe(
             wasNewlyTaken
@@ -2141,6 +2792,12 @@ export class TelegramNotificationService {
           };
         }
 
+        const restockIdempKey =
+          cq.message?.chat?.id !== undefined &&
+          cq.message?.message_id !== undefined
+            ? `tg_restock:${cq.message.chat.id}:${cq.message.message_id}:${medId}:${qty}`
+            : `tg_restock_cq:${cq.id}`;
+
         const { DoseClusteringService } = await import(
           "./dose-clustering.service"
         );
@@ -2151,6 +2808,7 @@ export class TelegramNotificationService {
           {
             origin: "TELEGRAM",
             role: isAdminSender ? "ADMIN" : "PATIENT",
+            idempotencyKey: restockIdempKey,
           }
         );
         safeRevalidateHome();
@@ -2184,14 +2842,36 @@ export class TelegramNotificationService {
             ? Math.min(1440, Math.round(minsParsed))
             : 15;
 
-        if (UUID_REGEX.test(notifId)) {
-          await query(
-            `UPDATE notification_queue
-             SET trigger_at = NOW() + ($2 || ' minutes')::INTERVAL,
-                 status = 'QUEUED'
-             WHERE id = $1::uuid`,
-            [notifId, String(mins)]
+        if (!UUID_REGEX.test(notifId)) {
+          await answerSafe("[ERROR] Identificador invalido.");
+          return {
+            ok: true,
+            action: "ignored",
+            message: "Identificador de notificacion invalido.",
+          };
+        }
+
+        const snoozeRes = await query<{ id: string }>(
+          `UPDATE notification_queue
+           SET trigger_at = NOW() + ($2 || ' minutes')::INTERVAL,
+               status = 'QUEUED'
+           WHERE id = $1::uuid
+             AND status IN ('QUEUED', 'SENT')
+             AND ($3::boolean OR source_type = 'MEDICATION_INTAKE')
+           RETURNING id`,
+          [notifId, String(mins), isAdminSender]
+        );
+
+        if (snoozeRes.rows.length === 0) {
+          await answerSafe(
+            "[ACCESO RESTRINGIDO] No autorizado o notificacion ya atendida."
           );
+          return {
+            ok: true,
+            action: "unauthorized_action",
+            message:
+              "[ACCESO RESTRINGIDO] snooze denegado o notificacion ya confirmada.",
+          };
         }
 
         await answerSafe(`[POSPUESTO] Recordatorio reprogramado +${mins} min.`);
@@ -2203,6 +2883,17 @@ export class TelegramNotificationService {
       }
 
       if (prefix === "ack_restock" && parts[1]) {
+        if (!isAdminSender) {
+          await answerSafe(
+            "[ACCESO RESTRINGIDO] Accion exclusiva para administradores."
+          );
+          return {
+            ok: true,
+            action: "unauthorized_action",
+            message: "[ACCESO RESTRINGIDO] ack_restock requiere rol ADMIN.",
+          };
+        }
+
         const medId = parts[1];
         if (UUID_REGEX.test(medId)) {
           await query(
@@ -2232,17 +2923,50 @@ export class TelegramNotificationService {
           prefix === "ack_change") &&
         parts[1]
       ) {
+        if (
+          (prefix === "ack_missed" ||
+            prefix === "ack_report" ||
+            prefix === "ack_change") &&
+          !isAdminSender
+        ) {
+          await answerSafe(
+            "[ACCESO RESTRINGIDO] Accion exclusiva para administradores."
+          );
+          return {
+            ok: true,
+            action: "unauthorized_action",
+            message: `[ACCESO RESTRINGIDO] ${prefix} requiere rol ADMIN.`,
+          };
+        }
+
         const sourceOrId = parts[1];
+        let ackUpdatedCount = 0;
         if (prefix === "ack_notif" && UUID_REGEX.test(sourceOrId)) {
-          await query(
+          const ackRes = await query<{ id: string }>(
             `UPDATE notification_queue
              SET status = 'ACKNOWLEDGED',
                  acknowledged_at = NOW(),
                  acknowledged_by_chat_id = $3
              WHERE (id = $1::uuid OR callback_action_payload = $2)
-               AND status != 'ACKNOWLEDGED'`,
-            [sourceOrId, data, fromId]
+               AND ($4::boolean OR source_type IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT'))
+               AND status != 'ACKNOWLEDGED'
+             RETURNING id`,
+            [sourceOrId, data, fromId, isAdminSender]
           );
+          ackUpdatedCount = ackRes.rows.length;
+        } else if (prefix === "ack_notif") {
+          const ackRes = await query<{ id: string }>(
+            `UPDATE notification_queue
+             SET status = 'ACKNOWLEDGED',
+                 acknowledged_at = NOW(),
+                 acknowledged_by_chat_id = $2
+             WHERE callback_action_payload = $1
+               AND ($3::boolean OR source_type IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT'))
+               AND status != 'ACKNOWLEDGED'
+             RETURNING id`,
+            [data, fromId, isAdminSender]
+          );
+          ackUpdatedCount = ackRes.rows.length;
         } else {
           await query(
             `UPDATE notification_queue
@@ -2253,6 +2977,37 @@ export class TelegramNotificationService {
                AND status != 'ACKNOWLEDGED'`,
             [data, fromId]
           );
+        }
+
+        if (prefix === "ack_notif" && !isAdminSender && ackUpdatedCount === 0) {
+          const restrictedRes = UUID_REGEX.test(sourceOrId)
+            ? await query<{ id: string }>(
+                `SELECT id
+                 FROM notification_queue
+                 WHERE (id = $1::uuid OR callback_action_payload = $2)
+                   AND source_type NOT IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT')
+                 LIMIT 1`,
+                [sourceOrId, data]
+              )
+            : await query<{ id: string }>(
+                `SELECT id
+                 FROM notification_queue
+                 WHERE callback_action_payload = $1
+                   AND source_type NOT IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT')
+                 LIMIT 1`,
+                [data]
+              );
+          if (restrictedRes.rows.length > 0) {
+            await answerSafe(
+              "[ACCESO RESTRINGIDO] Accion exclusiva para administradores."
+            );
+            return {
+              ok: true,
+              action: "unauthorized_action",
+              message:
+                "[ACCESO RESTRINGIDO] ack_notif sobre alertas administrativas requiere rol ADMIN.",
+            };
+          }
         }
 
         if (prefix === "ack_change" && UUID_REGEX.test(parts[1]) && isAdminSender) {
@@ -2283,14 +3038,24 @@ export class TelegramNotificationService {
 
     const msgText = update.message?.text?.trim() ?? "";
     const chatId = update.message?.chat?.id;
+    const msgChatType = update.message?.chat?.type;
     const fromId = update.message?.from?.id ?? chatId;
 
     if (chatId !== undefined && msgText) {
+      if (msgChatType && msgChatType !== "private") {
+        return {
+          ok: true,
+          action: "unauthorized_chat",
+          message: "[ACCESO RESTRINGIDO] Chats grupales o canales no permitidos.",
+          statusHtml:
+            "<b>[ACCESO RESTRINGIDO]</b> Este bot opera unicamente en chats privados.",
+        };
+      }
+
       const senderRec =
-        (await this.resolveRecipientByChat(String(chatId))) ??
-        (fromId !== undefined
+        fromId !== undefined
           ? await this.resolveRecipientByChat(String(fromId))
-          : null);
+          : null;
 
       const normalizedCmd =
         msgText.split(/\s+/)[0]?.split("@")[0]?.toLowerCase() ?? "";
@@ -2431,6 +3196,10 @@ export class TelegramNotificationService {
 
       if (msgText === "[ Tomas de Hoy ]" || normalizedCmd === "/tomas") {
         const todayStr = getClinicalDateParts("America/Mexico_City").dateStr;
+        const { DoseClusteringService } = await import(
+          "./dose-clustering.service"
+        );
+        await DoseClusteringService.generateDailyIntakeLogsAndAlerts(todayStr);
 
         const logsRes = await query<{
           intake_log_id: string;
@@ -2456,7 +3225,7 @@ export class TelegramNotificationService {
            FROM intake_logs il
            JOIN intake_clusters ic ON ic.id = il.cluster_id
            JOIN medications m ON m.id = il.medication_id
-           WHERE (il.scheduled_for AT TIME ZONE 'America/Mexico_City')::date = $1::date
+           WHERE il.scheduled_date_local = $1::date
              AND il.cluster_id IS NOT NULL
            ORDER BY ic.anchor_time ASC, m.name ASC`,
           [todayStr]
@@ -2519,7 +3288,7 @@ export class TelegramNotificationService {
            FROM intake_logs il
            JOIN medications m ON m.id = il.medication_id
            LEFT JOIN medication_schedules ms ON ms.id = il.schedule_id
-           WHERE (il.scheduled_for AT TIME ZONE 'America/Mexico_City')::date = $1::date
+           WHERE il.scheduled_date_local = $1::date
              AND il.cluster_id IS NULL
              AND il.status = 'PENDING'
              AND m.is_active = TRUE
@@ -2602,64 +3371,70 @@ export class TelegramNotificationService {
           );
           const triggerLocalStr = `${todayStr} ${cluster.anchorTime}`;
 
-          const upsertRes = await query<{
-            id: string;
-            telegram_message_ids: unknown;
-          }>(
-            `INSERT INTO notification_queue (
-               source_type, source_id, stage, trigger_at, status,
-               title, message, callback_action_payload, idempotency_key
-             ) VALUES (
-               'MEDICATION_INTAKE', $1::uuid, 'EXACT_TIME',
-               (($2::text)::timestamp AT TIME ZONE 'America/Mexico_City'),
-               'SENT', $3, $4, $5, $6
-             )
-             ON CONFLICT (idempotency_key) DO UPDATE
-             SET message = EXCLUDED.message,
-                 status = CASE
-                   WHEN notification_queue.status = 'ACKNOWLEDGED' THEN 'SENT'
-                   ELSE notification_queue.status
-                 END
-             RETURNING id, telegram_message_ids`,
-            [
+          let replyMarkup: InlineKeyboardMarkup | undefined;
+
+          if (!isSimulation) {
+            const upsertRes = await query<{
+              id: string;
+              telegram_message_ids: unknown;
+            }>(
+              `INSERT INTO notification_queue (
+                 source_type, source_id, stage, trigger_at, status,
+                 title, message, callback_action_payload, idempotency_key
+               ) VALUES (
+                 'MEDICATION_INTAKE', $1::uuid, 'EXACT_TIME',
+                 (($2::text)::timestamp AT TIME ZONE 'America/Mexico_City'),
+                 'SENT', $3, $4, $5, $6
+               )
+               ON CONFLICT (idempotency_key) DO UPDATE
+               SET message = EXCLUDED.message,
+                   status = CASE
+                     WHEN notification_queue.status = 'ACKNOWLEDGED' THEN 'SENT'
+                     ELSE notification_queue.status
+                   END
+               RETURNING id, telegram_message_ids`,
+              [
+                cluster.clusterId,
+                triggerLocalStr,
+                `[BLOQUE DE MEDICACION - ${timeHHMM}] ${cluster.label}`,
+                blockHtml,
+                callbackPayload,
+                idempotencyKey,
+              ]
+            );
+
+            const notifRow = upsertRes.rows[0];
+            replyMarkup = this.buildClusterInlineKeyboard(
+              notifRow.id,
               cluster.clusterId,
-              triggerLocalStr,
-              `[BLOQUE DE MEDICACION - ${timeHHMM}] ${cluster.label}`,
+              todayStr,
+              cluster.pendingItems
+            );
+
+            const sentRef = await sendTelegramMessageSafe(
+              botToken,
+              chatId,
               blockHtml,
-              callbackPayload,
-              idempotencyKey,
-            ]
-          );
-
-          const notifRow = upsertRes.rows[0];
-          const replyMarkup = this.buildClusterInlineKeyboard(
-            notifRow.id,
-            cluster.clusterId,
-            todayStr,
-            cluster.pendingItems
-          );
-
-          const sentRef = await sendTelegramMessageSafe(
-            botToken,
-            chatId,
-            blockHtml,
-            replyMarkup,
-            simOffset
-          );
-          simOffset += 1;
-
-          if (sentRef) {
-            const mergedRefs = mergeDeliveredMessageRefs(
-              parseDeliveredMessageRefs(notifRow.telegram_message_ids),
-              [sentRef]
+              replyMarkup,
+              simOffset
             );
-            await query(
-              `UPDATE notification_queue
-               SET telegram_message_ids = $2::jsonb,
-                   sent_at = COALESCE(sent_at, NOW())
-               WHERE id = $1::uuid`,
-              [notifRow.id, JSON.stringify(mergedRefs)]
-            );
+            simOffset += 1;
+
+            if (sentRef) {
+              const mergedRefs = mergeDeliveredMessageRefs(
+                parseDeliveredMessageRefs(notifRow.telegram_message_ids),
+                [sentRef]
+              );
+              await query(
+                `UPDATE notification_queue
+                 SET telegram_message_ids = $2::jsonb,
+                     sent_at = COALESCE(sent_at, NOW())
+                 WHERE id = $1::uuid`,
+                [notifRow.id, JSON.stringify(mergedRefs)]
+              );
+            }
+          } else {
+            simOffset += 1;
           }
 
           blocksHtml.push(blockHtml);
@@ -2764,13 +3539,13 @@ export class TelegramNotificationService {
           category: EventCategory;
           specialist_or_center: string | null;
           location_address: string | null;
-          event_datetime: string;
+          event_datetime_local: string;
           date_is_estimated: boolean;
           preparation_instructions: string | null;
         }>(
           `SELECT
              id, title, category, specialist_or_center, location_address,
-             event_datetime::text AS event_datetime,
+             TO_CHAR(event_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') AS event_datetime_local,
              date_is_estimated,
              preparation_instructions
            FROM clinical_events
@@ -2790,7 +3565,7 @@ export class TelegramNotificationService {
           );
         } else {
           for (const evt of eventsRes.rows) {
-            const dt = evt.event_datetime.slice(0, 16).replace("T", " ");
+            const dt = evt.event_datetime_local;
             const tag = EVENT_CATEGORY_TAG[evt.category] ?? "[EVENTO]";
             const flag = evt.date_is_estimated ? "(Estimada)" : "(Oficial)";
             lines.push(
@@ -2906,7 +3681,7 @@ export class TelegramNotificationService {
   ): Promise<TelegramRecipient> {
     const column = TOGGLEABLE_COLUMNS[field];
     if (!column) {
-      throw new Error(`Campo de permiso no permitido: ${String(field)}`);
+      throw new DomainError(`Campo de permiso no permitido: ${String(field)}`);
     }
     const res = await query<TelegramRecipientRow>(
       `UPDATE telegram_recipients
@@ -2917,7 +3692,7 @@ export class TelegramNotificationService {
     );
     const updated = res.rows[0];
     if (!updated) {
-      throw new Error("Destinatario de Telegram no encontrado.");
+      throw new DomainError("Destinatario de Telegram no encontrado.", 404);
     }
     return updated;
   }
@@ -2971,7 +3746,7 @@ export class TelegramNotificationService {
     );
     const updated = res.rows[0];
     if (!updated) {
-      throw new Error("Destinatario de Telegram no encontrado.");
+      throw new DomainError("Destinatario de Telegram no encontrado.", 404);
     }
     await GovernanceAuditService.log({
       entity_type: "TELEGRAM_RECIPIENT",
@@ -2994,7 +3769,7 @@ export class TelegramNotificationService {
     );
     const deleted = res.rows[0];
     if (!deleted) {
-      throw new Error("Destinatario de Telegram no encontrado.");
+      throw new DomainError("Destinatario de Telegram no encontrado.", 404);
     }
     await GovernanceAuditService.log({
       entity_type: "TELEGRAM_RECIPIENT",
@@ -3023,7 +3798,7 @@ export class TelegramNotificationService {
     );
     const updated = res.rows[0];
     if (!updated) {
-      throw new Error("Notificacion no encontrada.");
+      throw new DomainError("Notificacion no encontrada.", 404);
     }
     await GovernanceAuditService.log({
       entity_type: "NOTIFICATION",
@@ -3051,7 +3826,7 @@ export class TelegramNotificationService {
     );
     const updated = res.rows[0];
     if (!updated) {
-      throw new Error("Notificacion no encontrada.");
+      throw new DomainError("Notificacion no encontrada.", 404);
     }
     await GovernanceAuditService.log({
       entity_type: "NOTIFICATION",
@@ -3074,7 +3849,7 @@ export class TelegramNotificationService {
     );
     const deleted = res.rows[0];
     if (!deleted) {
-      throw new Error("Notificacion no encontrada.");
+      throw new DomainError("Notificacion no encontrada.", 404);
     }
     await GovernanceAuditService.log({
       entity_type: "NOTIFICATION",
@@ -3205,19 +3980,49 @@ export class TelegramNotificationService {
     }
   }
 
-  static async registerVercelWebhook(baseUrl?: string): Promise<{
+  static async registerVercelWebhook(
+    baseUrl?: string,
+    actor = "Admin Web"
+  ): Promise<{
     ok: boolean;
     simulated: boolean;
     webhook_url: string;
     secret_configured: boolean;
     detail: string;
   }> {
+    const isProd =
+      process.env.NODE_ENV === "production" || process.env.VERCEL === "1";
+
+    const allowedHosts = new Set<string>();
+    const envOrigins = [
+      process.env.NEXT_PUBLIC_APP_URL?.trim(),
+      process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim(),
+      process.env.VERCEL_URL?.trim(),
+    ].filter((v): v is string => Boolean(v));
+
+    for (const rawEnv of envOrigins) {
+      try {
+        const parsedEnv = new URL(normalizeHttpOrigin(rawEnv));
+        if (parsedEnv.hostname) {
+          allowedHosts.add(parsedEnv.hostname.toLowerCase());
+        }
+      } catch {
+        // Ignorar variable de entorno mal formada
+      }
+    }
+
     const rawCandidate =
       baseUrl?.trim() ||
       process.env.NEXT_PUBLIC_APP_URL?.trim() ||
       process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim() ||
       process.env.VERCEL_URL?.trim() ||
-      "http://localhost:3000";
+      (isProd ? "" : "http://localhost:3000");
+
+    if (!rawCandidate) {
+      throw new DomainError(
+        "No existe URL de aplicacion configurada (NEXT_PUBLIC_APP_URL / VERCEL_PROJECT_PRODUCTION_URL)."
+      );
+    }
 
     const origin = normalizeHttpOrigin(rawCandidate);
 
@@ -3225,35 +4030,65 @@ export class TelegramNotificationService {
     try {
       parsedOrigin = new URL(origin);
     } catch {
-      throw new Error(`URL base invalida para webhook: ${origin}`);
+      throw new DomainError(`URL base invalida para webhook: ${origin}`);
+    }
+
+    const hostLower = parsedOrigin.hostname.toLowerCase();
+    const isLocalHost = hostLower === "localhost" || hostLower === "127.0.0.1";
+
+    if (isProd && parsedOrigin.protocol !== "https:") {
+      throw new DomainError(
+        "URL base invalida: en produccion solo se permite protocolo https://."
+      );
     }
     if (
-      parsedOrigin.protocol !== "http:" &&
-      parsedOrigin.protocol !== "https:"
+      !isProd &&
+      parsedOrigin.protocol !== "https:" &&
+      !(parsedOrigin.protocol === "http:" && isLocalHost)
     ) {
-      throw new Error(
-        "URL base invalida: solo se permiten protocolos http:// o https://."
+      throw new DomainError(
+        "URL base invalida: solo se permite https:// (o http://localhost en desarrollo)."
       );
     }
 
-    const cleanedOrigin = origin.replace(/\/+$/, "");
-    const webhookUrl = cleanedOrigin.endsWith("/api/telegram/webhook")
-      ? cleanedOrigin
-      : `${cleanedOrigin}/api/telegram/webhook`;
-
-    try {
-      const parsedWebhook = new URL(webhookUrl);
-      if (!parsedWebhook.hostname) {
-        throw new Error(`URL de webhook sin host valido: ${webhookUrl}`);
+    if (isProd) {
+      if (allowedHosts.size === 0 || !allowedHosts.has(hostLower)) {
+        throw new DomainError(
+          "Host no autorizado para webhook: debe coincidir con NEXT_PUBLIC_APP_URL, VERCEL_PROJECT_PRODUCTION_URL o VERCEL_URL.",
+          403
+        );
       }
-    } catch {
-      throw new Error(`URL de webhook invalida: ${webhookUrl}`);
+    } else if (allowedHosts.size > 0 && !isLocalHost && !allowedHosts.has(hostLower)) {
+      throw new DomainError(
+        "Host no autorizado para webhook: debe coincidir con los origenes configurados.",
+        403
+      );
     }
+
+    const webhookUrl = new URL(
+      "/api/telegram/webhook",
+      parsedOrigin.origin
+    ).toString();
 
     const token = getBotToken();
     const secretToken = process.env.TELEGRAM_WEBHOOK_SECRET?.trim() || undefined;
 
+    if (isProd && !secretToken) {
+      throw new DomainError(
+        "TELEGRAM_WEBHOOK_SECRET es obligatoria en produccion para registrar el webhook.",
+        500
+      );
+    }
+
     if (!token) {
+      await GovernanceAuditService.log({
+        entity_type: "TELEGRAM_WEBHOOK",
+        entity_id: hostLower,
+        entity_label: webhookUrl,
+        action: "UPDATE",
+        actor,
+        summary: `Validacion local de webhook hacia ${webhookUrl} (sin TELEGRAM_BOT_TOKEN).`,
+      });
       return {
         ok: true,
         simulated: true,
@@ -3268,6 +4103,15 @@ export class TelegramNotificationService {
       url: webhookUrl,
       secret_token: secretToken,
       allowed_updates: ["message", "callback_query"],
+    });
+
+    await GovernanceAuditService.log({
+      entity_type: "TELEGRAM_WEBHOOK",
+      entity_id: hostLower,
+      entity_label: webhookUrl,
+      action: "UPDATE",
+      actor,
+      summary: `Webhook de Telegram registrado en ${webhookUrl}.`,
     });
 
     return {

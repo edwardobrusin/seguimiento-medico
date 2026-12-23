@@ -1,3 +1,4 @@
+import { DomainError } from "@/lib/api-error";
 import { query, withTransaction, type DbExecutor } from "@/lib/db/client";
 import { INTAKE_RULE_LABEL } from "@/lib/clinical-labels";
 import {
@@ -5,7 +6,7 @@ import {
   isDateActiveForMedication,
   normalizeActiveDays,
 } from "@/lib/periodicity";
-import { getClinicalDateParts } from "@/lib/utils";
+import { escapeHtml, getClinicalDateParts } from "@/lib/utils";
 import type {
   IntakeCluster,
   IntakeConstraint,
@@ -53,6 +54,7 @@ export interface RestockOptions {
   provider_or_pharmacy?: string | null;
   payment_method?: string | null;
   log_expense?: boolean;
+  idempotencyKey?: string;
 }
 
 interface ClusterRow {
@@ -205,7 +207,7 @@ export class DoseClusteringService {
       [
         med.id,
         `[ALERTA DE RESTOCK CRITICO] ${med.name}`,
-        `Inventario actual: ${med.current_stock} (${med.presentation}). Cobertura estimada: ${med.days_of_supply_remaining} dias. Se requiere reabastecimiento inmediato.`,
+        `Inventario actual: ${med.current_stock} (${escapeHtml(med.presentation)}). Cobertura estimada: ${med.days_of_supply_remaining} dias. Se requiere reabastecimiento inmediato.`,
         `ack_restock:${med.id}`,
         `RESTOCK_${med.id}_${todayStr}`,
       ]
@@ -295,128 +297,182 @@ export class DoseClusteringService {
     const purchasePriority = input.purchase_priority ?? 2;
     const safetyBufferDays = input.safety_buffer_days ?? 7;
 
-    let beforeSnap = null;
-    if (input.id) {
-      beforeSnap = await MedicationVersionService.buildMedicationSnapshot(
-        input.id
-      );
-      if (beforeSnap) {
-        await MedicationVersionService.ensureBaselineVersion(
-          input.id,
-          beforeSnap
+    const { medication, closedSentNotifs } = await withTransaction(
+      async (tx) => {
+        let beforeSnap = null;
+        if (input.id) {
+          beforeSnap =
+            await MedicationVersionService.buildMedicationSnapshot(
+              input.id,
+              tx
+            );
+          if (beforeSnap) {
+            if (!beforeSnap.is_active && ctx.role !== "ADMIN") {
+              throw new DomainError(
+                "Solo el administrador puede modificar medicamentos archivados.",
+                403
+              );
+            }
+            await MedicationVersionService.ensureBaselineVersion(
+              input.id,
+              beforeSnap,
+              tx
+            );
+          }
+        }
+
+        const medResult = await tx.query<Medication>(
+          input.id
+            ? `UPDATE medications
+               SET name = $2,
+                   active_ingredient = $3,
+                   presentation = $4,
+                   units_per_package = $5,
+                   package_price = $6,
+                   dose_amount = $7,
+                   current_stock = $8,
+                   frequency_type = $9::med_frequency_type,
+                   frequency_value = $10,
+                   tolerance_window_mins = $11,
+                   intake_rule = $12::intake_constraint,
+                   active_days = $13::jsonb,
+                   schedule_start_date = $14::date,
+                   daily_consumption_rate = $15,
+                   preferred_pharmacy = $16,
+                   purchase_priority = $17,
+                   safety_buffer_days = $18,
+                   clinical_notes = $19,
+                   updated_at = NOW()
+               WHERE id = $1::uuid
+                 AND ($20::boolean OR is_active = TRUE)
+               RETURNING ${MEDICATION_RETURNING}`
+            : `INSERT INTO medications (
+                 name, active_ingredient, presentation, units_per_package, package_price,
+                 dose_amount, current_stock, frequency_type, frequency_value,
+                 tolerance_window_mins, intake_rule, active_days, schedule_start_date,
+                 daily_consumption_rate, preferred_pharmacy, purchase_priority,
+                 safety_buffer_days, clinical_notes
+               ) VALUES (
+                 $1, $2, $3, $4, $5,
+                 $6, $7, $8::med_frequency_type, $9,
+                 $10, $11::intake_constraint, $12::jsonb, $13::date,
+                 $14, $15, $16,
+                 $17, $18
+               )
+               RETURNING ${MEDICATION_RETURNING}`,
+          input.id
+            ? [
+                input.id,
+                input.name.trim(),
+                input.active_ingredient?.trim() || null,
+                input.presentation.trim(),
+                unitsPerPkg,
+                packagePrice,
+                input.dose_amount,
+                currentStock,
+                input.frequency_type,
+                input.frequency_value,
+                input.tolerance_window_mins,
+                input.intake_rule,
+                activeDays ? JSON.stringify(activeDays) : null,
+                scheduleStartDate,
+                dailyRate,
+                input.preferred_pharmacy?.trim() || null,
+                purchasePriority,
+                safetyBufferDays,
+                input.clinical_notes?.trim() || null,
+                ctx.role === "ADMIN",
+              ]
+            : [
+                input.name.trim(),
+                input.active_ingredient?.trim() || null,
+                input.presentation.trim(),
+                unitsPerPkg,
+                packagePrice,
+                input.dose_amount,
+                currentStock,
+                input.frequency_type,
+                input.frequency_value,
+                input.tolerance_window_mins,
+                input.intake_rule,
+                activeDays ? JSON.stringify(activeDays) : null,
+                scheduleStartDate,
+                dailyRate,
+                input.preferred_pharmacy?.trim() || null,
+                purchasePriority,
+                safetyBufferDays,
+                input.clinical_notes?.trim() || null,
+              ]
         );
+
+        const medicationRow = medResult.rows[0];
+        if (!medicationRow) {
+          throw new DomainError("No se pudo guardar el medicamento solicitado.");
+        }
+        const savedMed = normalizeMedicationRow(medicationRow);
+
+        await this.optimizeMedicationSchedules(savedMed.id, input.ideal_times, {
+          eventLinkedOnly: input.event_linked_only,
+          txExecutor: tx,
+        });
+
+        if (input.id) {
+          const todayStr = getClinicalDateParts("America/Mexico_City").dateStr;
+          await tx.query(
+            `DELETE FROM intake_logs
+             WHERE medication_id = $1::uuid
+               AND status = 'PENDING'
+               AND scheduled_date_local = $2::date`,
+            [savedMed.id, todayStr]
+          );
+        }
+
+        const closedSent = await this.syncRestockAlertState(
+          tx,
+          savedMed,
+          ctx.actor
+        );
+
+        const afterSnap =
+          await MedicationVersionService.buildMedicationSnapshot(
+            savedMed.id,
+            tx
+          );
+        if (afterSnap) {
+          await MedicationVersionService.recordMedicationVersion(
+            {
+              medicationId: savedMed.id,
+              action: input.id ? "UPDATE" : "CREATE",
+              context: ctx,
+              summary: input.id
+                ? `Medicamento "${savedMed.name}" actualizado (dosis ${savedMed.dose_amount} ${savedMed.presentation}, tasa ${savedMed.daily_consumption_rate}/dia).`
+                : `Medicamento "${savedMed.name}" registrado en catalogo clinico.`,
+              beforeSnapshot: beforeSnap,
+              afterSnapshot: afterSnap,
+            },
+            tx
+          );
+        }
+
+        await GovernanceAuditService.log(
+          {
+            entity_type: "MEDICATION",
+            entity_id: savedMed.id,
+            entity_label: savedMed.name,
+            action: input.id ? "UPDATE" : "CREATE",
+            actor: ctx.actor,
+            summary: input.id
+              ? `Medicamento "${savedMed.name}" actualizado (dosis ${savedMed.dose_amount} ${savedMed.presentation}, tasa ${savedMed.daily_consumption_rate}/dia).`
+              : `Medicamento "${savedMed.name}" registrado en catalogo clinico.`,
+          },
+          tx
+        );
+
+        return { medication: savedMed, closedSentNotifs: closedSent };
       }
-    }
-
-    const medResult = await query<Medication>(
-      input.id
-        ? `UPDATE medications
-           SET name = $2,
-               active_ingredient = $3,
-               presentation = $4,
-               units_per_package = $5,
-               package_price = $6,
-               dose_amount = $7,
-               current_stock = $8,
-               frequency_type = $9::med_frequency_type,
-               frequency_value = $10,
-               tolerance_window_mins = $11,
-               intake_rule = $12::intake_constraint,
-               active_days = $13::jsonb,
-               schedule_start_date = $14::date,
-               daily_consumption_rate = $15,
-               preferred_pharmacy = $16,
-               purchase_priority = $17,
-               safety_buffer_days = $18,
-               clinical_notes = $19,
-               updated_at = NOW()
-           WHERE id = $1::uuid
-           RETURNING ${MEDICATION_RETURNING}`
-        : `INSERT INTO medications (
-             name, active_ingredient, presentation, units_per_package, package_price,
-             dose_amount, current_stock, frequency_type, frequency_value,
-             tolerance_window_mins, intake_rule, active_days, schedule_start_date,
-             daily_consumption_rate, preferred_pharmacy, purchase_priority,
-             safety_buffer_days, clinical_notes
-           ) VALUES (
-             $1, $2, $3, $4, $5,
-             $6, $7, $8::med_frequency_type, $9,
-             $10, $11::intake_constraint, $12::jsonb, $13::date,
-             $14, $15, $16,
-             $17, $18
-           )
-           RETURNING ${MEDICATION_RETURNING}`,
-      input.id
-        ? [
-            input.id,
-            input.name.trim(),
-            input.active_ingredient?.trim() || null,
-            input.presentation.trim(),
-            unitsPerPkg,
-            packagePrice,
-            input.dose_amount,
-            currentStock,
-            input.frequency_type,
-            input.frequency_value,
-            input.tolerance_window_mins,
-            input.intake_rule,
-            activeDays ? JSON.stringify(activeDays) : null,
-            scheduleStartDate,
-            dailyRate,
-            input.preferred_pharmacy?.trim() || null,
-            purchasePriority,
-            safetyBufferDays,
-            input.clinical_notes?.trim() || null,
-          ]
-        : [
-            input.name.trim(),
-            input.active_ingredient?.trim() || null,
-            input.presentation.trim(),
-            unitsPerPkg,
-            packagePrice,
-            input.dose_amount,
-            currentStock,
-            input.frequency_type,
-            input.frequency_value,
-            input.tolerance_window_mins,
-            input.intake_rule,
-            activeDays ? JSON.stringify(activeDays) : null,
-            scheduleStartDate,
-            dailyRate,
-            input.preferred_pharmacy?.trim() || null,
-            purchasePriority,
-            safetyBufferDays,
-            input.clinical_notes?.trim() || null,
-          ]
     );
-
-    const medicationRow = medResult.rows[0];
-    if (!medicationRow) {
-      throw new Error("No se pudo guardar el medicamento solicitado.");
-    }
-    const medication = normalizeMedicationRow(medicationRow);
-
-    await this.optimizeMedicationSchedules(medication.id, input.ideal_times, {
-      eventLinkedOnly: input.event_linked_only,
-    });
-
-    if (input.id) {
-      const todayStr = getClinicalDateParts("America/Mexico_City").dateStr;
-      await query(
-        `DELETE FROM intake_logs
-         WHERE medication_id = $1::uuid
-           AND status = 'PENDING'
-           AND (scheduled_for AT TIME ZONE 'America/Mexico_City')::date = $2::date`,
-        [medication.id, todayStr]
-      );
-    }
 
     await this.generateDailyIntakeLogsAndAlerts();
-    const closedSentNotifs = await this.syncRestockAlertState(
-      { query },
-      medication,
-      ctx.actor
-    );
     if (closedSentNotifs.length > 0 && medication.current_stock !== null) {
       const { TelegramNotificationService } = await import(
         "./telegram-notification.service"
@@ -433,43 +489,17 @@ export class DoseClusteringService {
       );
     }
 
-    const afterSnap = await MedicationVersionService.buildMedicationSnapshot(
-      medication.id
-    );
-    if (afterSnap) {
-      await MedicationVersionService.recordMedicationVersion({
-        medicationId: medication.id,
-        action: input.id ? "UPDATE" : "CREATE",
-        context: ctx,
-        summary: input.id
-          ? `Medicamento "${medication.name}" actualizado (dosis ${medication.dose_amount} ${medication.presentation}, tasa ${medication.daily_consumption_rate}/dia).`
-          : `Medicamento "${medication.name}" registrado en catalogo clinico.`,
-        beforeSnapshot: beforeSnap,
-        afterSnapshot: afterSnap,
-      });
-    }
-
-    await GovernanceAuditService.log({
-      entity_type: "MEDICATION",
-      entity_id: medication.id,
-      entity_label: medication.name,
-      action: input.id ? "UPDATE" : "CREATE",
-      actor: ctx.actor,
-      summary: input.id
-        ? `Medicamento "${medication.name}" actualizado (dosis ${medication.dose_amount} ${medication.presentation}, tasa ${medication.daily_consumption_rate}/dia).`
-        : `Medicamento "${medication.name}" registrado en catalogo clinico.`,
-    });
-
     return medication;
   }
 
   static async optimizeMedicationSchedules(
     medicationId: string,
     baseIdealTimes?: string[],
-    options?: { eventLinkedOnly?: boolean }
+    options?: { eventLinkedOnly?: boolean; txExecutor?: DbExecutor }
   ): Promise<MedicationScheduleSummary[]> {
+    const reader: Pick<DbExecutor, "query"> = options?.txExecutor ?? { query };
     if (options?.eventLinkedOnly) {
-      await query(
+      await reader.query(
         `UPDATE medication_schedules
          SET is_active = FALSE
          WHERE medication_id = $1::uuid`,
@@ -478,16 +508,16 @@ export class DoseClusteringService {
       return [];
     }
 
-    const medRes = await query<Medication>(
+    const medRes = await reader.query<Medication>(
       `SELECT ${MEDICATION_RETURNING} FROM medications WHERE id = $1::uuid`,
       [medicationId]
     );
     const med = medRes.rows[0];
     if (!med) {
-      throw new Error("Medicamento no encontrado para optimizar horarios.");
+      throw new DomainError("Medicamento no encontrado para optimizar horarios.", 404);
     }
 
-    const clustersRes = await query<ClusterRow>(
+    const clustersRes = await reader.query<ClusterRow>(
       `SELECT id, label, anchor_time::text AS anchor_time, intake_rule
        FROM intake_clusters
        WHERE is_active = TRUE
@@ -495,7 +525,7 @@ export class DoseClusteringService {
     );
     const clusters = clustersRes.rows;
 
-    const existingRulesRes = await query<{
+    const existingRulesRes = await reader.query<{
       cluster_id: string;
       intake_rule: IntakeConstraint;
     }>(
@@ -634,7 +664,7 @@ export class DoseClusteringService {
 
     const created: MedicationScheduleSummary[] = [];
 
-    await withTransaction(async (tx) => {
+    const writeSchedules = async (tx: Pick<DbExecutor, "query">) => {
       await tx.query(
         `UPDATE medication_schedules
          SET is_active = FALSE
@@ -664,7 +694,13 @@ export class DoseClusteringService {
           day_of_week: null,
         });
       }
-    });
+    };
+
+    if (options?.txExecutor) {
+      await writeSchedules(options.txExecutor);
+    } else {
+      await withTransaction(writeSchedules);
+    }
 
     return created;
   }
@@ -709,7 +745,12 @@ export class DoseClusteringService {
          AND m.is_active = TRUE`
     );
 
-    let createdLogs = 0;
+    const medIds: string[] = [];
+    const scheduleIds: string[] = [];
+    const clusterIds: Array<string | null> = [];
+    const localTimestamps: string[] = [];
+    const dateLocalArr: string[] = [];
+    const doseAmounts: number[] = [];
 
     for (const row of schedulesRes.rows) {
       if (
@@ -735,61 +776,84 @@ export class DoseClusteringService {
         continue;
       }
 
-      const existsRes = await query<{ id: string }>(
-        `SELECT id FROM intake_logs
-         WHERE medication_id = $1::uuid
-           AND schedule_id = $2::uuid
-           AND (scheduled_for AT TIME ZONE 'America/Mexico_City')::date = $3::date
-         LIMIT 1`,
-        [row.medication_id, row.schedule_id, dateStr]
-      );
-
-      if (existsRes.rows.length === 0) {
-        const localTimestampStr = `${dateStr} ${row.effective_clustered_time}`;
-        await query(
-          `INSERT INTO intake_logs (
-             medication_id, schedule_id, cluster_id, scheduled_for, status, quantity_deducted
-           ) VALUES (
-             $1::uuid, $2::uuid, $3::uuid,
-             (($4::text)::timestamp AT TIME ZONE 'America/Mexico_City'),
-             'PENDING', $5
-           )`,
-          [
-            row.medication_id,
-            row.schedule_id,
-            row.cluster_id,
-            localTimestampStr,
-            row.dose_amount,
-          ]
-        );
-        createdLogs += 1;
-      }
+      medIds.push(row.medication_id);
+      scheduleIds.push(row.schedule_id);
+      clusterIds.push(row.cluster_id);
+      localTimestamps.push(`${dateStr} ${row.effective_clustered_time}`);
+      dateLocalArr.push(dateStr);
+      doseAmounts.push(row.dose_amount);
     }
 
-    const clusterGroupsRes = await query<{
-      cluster_id: string;
-      cluster_label: string;
-      anchor_time: string;
+    let createdLogs = 0;
+    if (medIds.length > 0) {
+      const insLogRes = await query<{ id: string }>(
+        `INSERT INTO intake_logs (
+           medication_id, schedule_id, cluster_id, scheduled_for, scheduled_date_local, status, quantity_deducted
+         )
+         SELECT
+           u.medication_id,
+           u.schedule_id,
+           u.cluster_id,
+           ((u.local_ts)::timestamp AT TIME ZONE 'America/Mexico_City'),
+           u.date_local,
+           'PENDING',
+           u.dose_amount
+         FROM UNNEST(
+           $1::uuid[],
+           $2::uuid[],
+           $3::uuid[],
+           $4::text[],
+           $5::date[],
+           $6::numeric[]
+         ) AS u(medication_id, schedule_id, cluster_id, local_ts, date_local, dose_amount)
+         ON CONFLICT (medication_id, schedule_id, scheduled_date_local)
+         WHERE schedule_id IS NOT NULL
+         DO NOTHING
+         RETURNING id`,
+        [
+          medIds,
+          scheduleIds,
+          clusterIds,
+          localTimestamps,
+          dateLocalArr,
+          doseAmounts,
+        ]
+      );
+      createdLogs = insLogRes.rowCount;
+    }
+
+    const pendingLogsRes = await query<{
+      intake_log_id: string;
+      cluster_id: string | null;
+      cluster_label: string | null;
+      anchor_time: string | null;
       med_name: string;
       quantity_deducted: number;
       presentation: string;
       intake_rule: IntakeConstraint;
+      effective_time: string;
     }>(
       `SELECT
+         il.id AS intake_log_id,
          ic.id AS cluster_id,
          ic.label AS cluster_label,
          ic.anchor_time::text AS anchor_time,
          m.name AS med_name,
          il.quantity_deducted::float8 AS quantity_deducted,
          m.presentation,
-         m.intake_rule
+         m.intake_rule,
+         COALESCE(
+           ms.effective_clustered_time::text,
+           (il.scheduled_for AT TIME ZONE 'America/Mexico_City')::time::text
+         ) AS effective_time
        FROM intake_logs il
-       JOIN intake_clusters ic ON ic.id = il.cluster_id
        JOIN medications m ON m.id = il.medication_id
-       WHERE (il.scheduled_for AT TIME ZONE 'America/Mexico_City')::date = $1::date
+       LEFT JOIN intake_clusters ic ON ic.id = il.cluster_id
+       LEFT JOIN medication_schedules ms ON ms.id = il.schedule_id
+       WHERE il.scheduled_date_local = $1::date
          AND il.status = 'PENDING'
          AND m.is_active = TRUE
-       ORDER BY ic.anchor_time ASC, m.name ASC`,
+       ORDER BY COALESCE(ic.anchor_time::text, ms.effective_clustered_time::text, (il.scheduled_for AT TIME ZONE 'America/Mexico_City')::time::text) ASC, m.name ASC`,
       [dateStr]
     );
 
@@ -801,68 +865,132 @@ export class DoseClusteringService {
         items: Array<{ name: string; dose: string; ruleLabel: string }>;
       }
     >();
+    const unclusteredRows: Array<{
+      intake_log_id: string;
+      med_name: string;
+      quantity_deducted: number;
+      presentation: string;
+      intake_rule: IntakeConstraint;
+      effective_time: string;
+    }> = [];
 
-    for (const r of clusterGroupsRes.rows) {
-      const existing = grouped.get(r.cluster_id) ?? {
-        label: r.cluster_label,
-        anchor_time: r.anchor_time,
-        items: [],
-      };
-      existing.items.push({
-        name: r.med_name,
-        dose: `${r.quantity_deducted} ${r.presentation}`,
-        ruleLabel: INTAKE_RULE_LABEL[r.intake_rule],
-      });
-      grouped.set(r.cluster_id, existing);
+    for (const r of pendingLogsRes.rows) {
+      if (r.cluster_id && r.cluster_label && r.anchor_time) {
+        const existing = grouped.get(r.cluster_id) ?? {
+          label: r.cluster_label,
+          anchor_time: r.anchor_time,
+          items: [],
+        };
+        existing.items.push({
+          name: r.med_name,
+          dose: `${r.quantity_deducted} ${r.presentation}`,
+          ruleLabel: INTAKE_RULE_LABEL[r.intake_rule],
+        });
+        grouped.set(r.cluster_id, existing);
+      } else {
+        unclusteredRows.push({
+          intake_log_id: r.intake_log_id,
+          med_name: r.med_name,
+          quantity_deducted: r.quantity_deducted,
+          presentation: r.presentation,
+          intake_rule: r.intake_rule,
+          effective_time: r.effective_time,
+        });
+      }
     }
 
-    let queuedNotifications = 0;
+    const notifSourceIds: string[] = [];
+    const notifTriggerLocals: string[] = [];
+    const notifTitles: string[] = [];
+    const notifMessages: string[] = [];
+    const notifCallbacks: string[] = [];
+    const notifIdempotencyKeys: string[] = [];
 
     for (const [clusterId, data] of grouped.entries()) {
       const hhmm = data.anchor_time.slice(0, 5);
       const itemLines = data.items.map(
         (it, i) =>
-          `<b>${i + 1}. ${it.name}</b> | Dosis: ${it.dose} | Regla: ${it.ruleLabel}`
+          `<b>${i + 1}. ${escapeHtml(it.name)}</b> | Dosis: ${escapeHtml(it.dose)} | Regla: ${escapeHtml(it.ruleLabel)}`
       );
       const message = [
-        `<b>[BLOQUE DE MEDICACION - ${hhmm}]</b>`,
+        `<b>[BLOQUE DE MEDICACION - ${escapeHtml(hhmm)}]</b>`,
         "----------------------------------------",
         ...itemLines,
         "----------------------------------------",
         "Estado: PENDIENTE DE CONFIRMACION",
       ].join("\n");
 
-      const idempotencyKey = `CLUSTER_${clusterId}_${dateStr}`;
-      const callbackPayload = `ack_cluster:${clusterId}:${dateStr}`;
-      const triggerLocalStr = `${dateStr} ${data.anchor_time}`;
+      notifSourceIds.push(clusterId);
+      notifTriggerLocals.push(`${dateStr} ${data.anchor_time}`);
+      notifTitles.push(`[BLOQUE DE MEDICACION - ${hhmm}] ${data.label}`);
+      notifMessages.push(message);
+      notifCallbacks.push(`ack_cluster:${clusterId}:${dateStr}`);
+      notifIdempotencyKeys.push(`CLUSTER_${clusterId}_${dateStr}`);
+    }
 
-      const insRes = await query<{ id: string }>(
+    for (const row of unclusteredRows) {
+      const time8 = row.effective_time.slice(0, 8);
+      const hhmm = time8.slice(0, 5);
+      const dose = `${row.quantity_deducted} ${row.presentation}`;
+      const ruleLabel = INTAKE_RULE_LABEL[row.intake_rule];
+      const message = [
+        `<b>[TOMA INDIVIDUAL - ${escapeHtml(hhmm)}]</b>`,
+        "----------------------------------------",
+        `<b>1. ${escapeHtml(row.med_name)}</b> | Dosis: ${escapeHtml(dose)} | Regla: ${escapeHtml(ruleLabel)}`,
+        "----------------------------------------",
+        "Estado: PENDIENTE DE CONFIRMACION",
+      ].join("\n");
+
+      notifSourceIds.push(row.intake_log_id);
+      notifTriggerLocals.push(`${dateStr} ${time8}`);
+      notifTitles.push(`[TOMA INDIVIDUAL - ${hhmm}] ${row.med_name}`);
+      notifMessages.push(message);
+      notifCallbacks.push(`ack_log:${row.intake_log_id}`);
+      notifIdempotencyKeys.push(`LOG_${row.intake_log_id}_${dateStr}`);
+    }
+
+    let queuedNotifications = 0;
+    if (notifSourceIds.length > 0) {
+      const insNotifRes = await query<{ id: string }>(
         `INSERT INTO notification_queue (
            source_type, source_id, stage, trigger_at, status,
            title, message, callback_action_payload, idempotency_key
-         ) VALUES (
-           'MEDICATION_INTAKE', $1::uuid, 'EXACT_TIME',
-           (($2::text)::timestamp AT TIME ZONE 'America/Mexico_City'),
-           'QUEUED', $3, $4, $5, $6
          )
+         SELECT
+           'MEDICATION_INTAKE',
+           u.source_id,
+           'EXACT_TIME',
+           ((u.trigger_local)::timestamp AT TIME ZONE 'America/Mexico_City'),
+           'QUEUED',
+           u.title,
+           u.message,
+           u.callback_payload,
+           u.idempotency_key
+         FROM UNNEST(
+           $1::uuid[],
+           $2::text[],
+           $3::text[],
+           $4::text[],
+           $5::text[],
+           $6::text[]
+         ) AS u(source_id, trigger_local, title, message, callback_payload, idempotency_key)
          ON CONFLICT (idempotency_key) DO UPDATE
-         SET message = CASE
-           WHEN notification_queue.status = 'QUEUED' THEN EXCLUDED.message
-           ELSE notification_queue.message
-         END
+         SET trigger_at = EXCLUDED.trigger_at,
+             title = EXCLUDED.title,
+             message = EXCLUDED.message
+         WHERE notification_queue.status = 'QUEUED'
+           AND notification_queue.sent_at IS NULL
          RETURNING id`,
         [
-          clusterId,
-          triggerLocalStr,
-          `[BLOQUE DE MEDICACION - ${hhmm}] ${data.label}`,
-          message,
-          callbackPayload,
-          idempotencyKey,
+          notifSourceIds,
+          notifTriggerLocals,
+          notifTitles,
+          notifMessages,
+          notifCallbacks,
+          notifIdempotencyKeys,
         ]
       );
-      if (insRes.rowCount > 0) {
-        queuedNotifications += 1;
-      }
+      queuedNotifications = insNotifRes.rowCount;
     }
 
     return { createdLogs, queuedNotifications };
@@ -881,7 +1009,7 @@ export class DoseClusteringService {
              taken_at = NOW(),
              recorded_by = $3
          WHERE cluster_id = $1::uuid
-           AND (scheduled_for AT TIME ZONE 'America/Mexico_City')::date = $2::date
+           AND scheduled_date_local = $2::date
            AND status = 'PENDING'
          RETURNING medication_id`,
         [clusterId, dateStr, recordedBy]
@@ -891,11 +1019,10 @@ export class DoseClusteringService {
         `UPDATE notification_queue
          SET status = 'ACKNOWLEDGED',
              acknowledged_at = NOW(),
-             acknowledged_by_chat_id = $3
-         WHERE idempotency_key IN ($2, $4)
+             acknowledged_by_chat_id = $2
+         WHERE idempotency_key IN ($1, $3)
            AND status != 'ACKNOWLEDGED'`,
         [
-          clusterId,
           `CLUSTER_${clusterId}_${dateStr}`,
           recordedBy,
           `MISSED_CLUSTER_${clusterId}_${dateStr}`,
@@ -947,48 +1074,78 @@ export class DoseClusteringService {
     options?: { origin?: "WEB" | "TELEGRAM" }
   ): Promise<{ clusterId: string | null; dateStr: string | null }> {
     const hasObservations = observations !== undefined;
-    const res = await query<{
-      cluster_id: string | null;
-      date_str: string;
-      medication_id: string;
-    }>(
-      `UPDATE intake_logs
-       SET status = $2::intake_status,
-           taken_at = CASE
-             WHEN $2::intake_status = 'TAKEN' THEN COALESCE(taken_at, NOW())
-             ELSE NULL
-           END,
-           recorded_by = $3,
-           observations = CASE WHEN $5::boolean THEN $4 ELSE observations END
-       WHERE id = $1::uuid
-       RETURNING cluster_id, (scheduled_for AT TIME ZONE 'America/Mexico_City')::date::text AS date_str, medication_id`,
-      [intakeLogId, status, recordedBy, observations ?? null, hasObservations]
-    );
-
-    const row = res.rows[0];
-    if (row?.cluster_id && row?.date_str && status !== "PENDING") {
-      const pendingRemRes = await query<{ c: string }>(
-        `SELECT COUNT(*)::text AS c
-         FROM intake_logs
-         WHERE cluster_id = $1::uuid
-           AND (scheduled_for AT TIME ZONE 'America/Mexico_City')::date = $2::date
-           AND status = 'PENDING'`,
-        [row.cluster_id, row.date_str]
+    const row = await withTransaction(async (tx) => {
+      const res = await tx.query<{
+        cluster_id: string | null;
+        date_str: string;
+        medication_id: string;
+      }>(
+        `UPDATE intake_logs
+         SET status = $2::intake_status,
+             taken_at = CASE
+               WHEN $2::intake_status = 'TAKEN' THEN COALESCE(taken_at, NOW())
+               ELSE NULL
+             END,
+             recorded_by = $3,
+             observations = CASE WHEN $5::boolean THEN $4 ELSE observations END
+         WHERE id = $1::uuid
+         RETURNING cluster_id, (scheduled_for AT TIME ZONE 'America/Mexico_City')::date::text AS date_str, medication_id`,
+        [intakeLogId, status, recordedBy, observations ?? null, hasObservations]
       );
-      if (Number(pendingRemRes.rows[0]?.c ?? "0") === 0) {
-        await query(
+
+      const updatedRow = res.rows[0];
+      if (!updatedRow) {
+        throw new DomainError("Registro de toma no encontrado.", 404);
+      }
+
+      if (updatedRow.cluster_id && updatedRow.date_str && status !== "PENDING") {
+        const pendingRemRes = await tx.query<{ c: string }>(
+          `SELECT COUNT(*)::text AS c
+           FROM intake_logs
+           WHERE cluster_id = $1::uuid
+             AND scheduled_date_local = $2::date
+             AND status = 'PENDING'`,
+          [updatedRow.cluster_id, updatedRow.date_str]
+        );
+        if (Number(pendingRemRes.rows[0]?.c ?? "0") === 0) {
+          await tx.query(
+            `UPDATE notification_queue
+             SET status = 'ACKNOWLEDGED',
+                 acknowledged_at = NOW(),
+                 acknowledged_by_chat_id = $2
+             WHERE idempotency_key IN ($1, $3)
+               AND status != 'ACKNOWLEDGED'`,
+            [
+              `MISSED_CLUSTER_${updatedRow.cluster_id}_${updatedRow.date_str}`,
+              recordedBy,
+              `CLUSTER_${updatedRow.cluster_id}_${updatedRow.date_str}`,
+            ]
+          );
+        }
+      } else if (
+        !updatedRow.cluster_id &&
+        updatedRow.date_str &&
+        status !== "PENDING"
+      ) {
+        await tx.query(
           `UPDATE notification_queue
            SET status = 'ACKNOWLEDGED',
                acknowledged_at = NOW(),
-               acknowledged_by_chat_id = $2
-           WHERE idempotency_key = $1
+               acknowledged_by_chat_id = $3
+           WHERE idempotency_key IN ($1, $2)
              AND status != 'ACKNOWLEDGED'`,
-          [`MISSED_CLUSTER_${row.cluster_id}_${row.date_str}`, recordedBy]
+          [
+            `LOG_${intakeLogId}_${updatedRow.date_str}`,
+            `MISSED_LOG_${intakeLogId}_${updatedRow.date_str}`,
+            recordedBy,
+          ]
         );
       }
-    }
 
-    if (options?.origin !== "TELEGRAM" && row?.cluster_id && row?.date_str) {
+      return updatedRow;
+    });
+
+    if (options?.origin !== "TELEGRAM" && row.cluster_id && row.date_str) {
       const { TelegramNotificationService } = await import(
         "./telegram-notification.service"
       );
@@ -999,9 +1156,25 @@ export class DoseClusteringService {
     }
 
     return {
-      clusterId: row?.cluster_id ?? null,
-      dateStr: row?.date_str ?? null,
+      clusterId: row.cluster_id ?? null,
+      dateStr: row.date_str ?? null,
     };
+  }
+
+  static async updateIntakeObservation(
+    intakeLogId: string,
+    observations: string | null
+  ): Promise<void> {
+    const res = await query<{ id: string }>(
+      `UPDATE intake_logs
+       SET observations = $2
+       WHERE id = $1::uuid
+       RETURNING id`,
+      [intakeLogId, observations]
+    );
+    if (res.rows.length === 0) {
+      throw new DomainError("Registro de toma no encontrado.", 404);
+    }
   }
 
   static async deleteIntakeLog(
@@ -1022,7 +1195,7 @@ export class DoseClusteringService {
     );
     const deleted = res.rows[0];
     if (!deleted) {
-      throw new Error("Registro de toma no encontrado.");
+      throw new DomainError("Registro de toma no encontrado.", 404);
     }
 
     await GovernanceAuditService.log({
@@ -1060,13 +1233,46 @@ export class DoseClusteringService {
     const actorRole: "ADMIN" | "PATIENT" | "SYSTEM" =
       options?.role ?? "ADMIN";
 
+    const idempKey = options?.idempotencyKey?.trim() || null;
+
     const { med, sentNotifications } = await withTransaction(async (tx) => {
+      const lockedMedRes = await tx.query<Medication>(
+        `SELECT ${MEDICATION_RETURNING}
+         FROM medications
+         WHERE id = $1::uuid
+         FOR UPDATE`,
+        [medicationId]
+      );
+      const lockedMed = lockedMedRes.rows[0];
+      if (!lockedMed) {
+        throw new DomainError("Medicamento no encontrado para restock.", 404);
+      }
+
+      if (idempKey) {
+        const dupRes = await tx.query<{ id: string }>(
+          `SELECT id
+           FROM governance_audit_logs
+           WHERE entity_type = 'MEDICATION'
+             AND entity_id = $1
+             AND action = 'RESTOCK'
+             AND metadata->>'idempotency_key' = $2
+           LIMIT 1`,
+          [medicationId, idempKey]
+        );
+        if (dupRes.rows.length > 0) {
+          return {
+            med: normalizeMedicationRow(lockedMed),
+            sentNotifications: [],
+          };
+        }
+      }
+
       const beforeSnap = await MedicationVersionService.buildMedicationSnapshot(
         medicationId,
         tx
       );
       if (!beforeSnap) {
-        throw new Error("Medicamento no encontrado para restock.");
+        throw new DomainError("Medicamento no encontrado para restock.", 404);
       }
       await MedicationVersionService.ensureBaselineVersion(
         medicationId,
@@ -1177,6 +1383,7 @@ export class DoseClusteringService {
           action: "RESTOCK",
           actor: recordedBy,
           summary: `Restock de +${quantityToAdd} ${updatedMed.presentation} en "${updatedMed.name}". Stock resultante: ${updatedMed.current_stock}.`,
+          ...(idempKey ? { metadata: { idempotency_key: idempKey } } : {}),
         },
         tx
       );
@@ -1220,7 +1427,7 @@ export class DoseClusteringService {
         tx
       );
       if (!beforeSnap) {
-        throw new Error("Medicamento no encontrado para ajustar stock.");
+        throw new DomainError("Medicamento no encontrado para ajustar stock.", 404);
       }
       await MedicationVersionService.ensureBaselineVersion(
         medicationId,
@@ -1304,7 +1511,7 @@ export class DoseClusteringService {
         tx
       );
       if (!beforeSnap) {
-        throw new Error("Medicamento no encontrado para archivar.");
+        throw new DomainError("Medicamento no encontrado para archivar.", 404);
       }
       await MedicationVersionService.ensureBaselineVersion(
         medicationId,
@@ -1329,7 +1536,7 @@ export class DoseClusteringService {
         `DELETE FROM intake_logs
          WHERE medication_id = $1::uuid
            AND status = 'PENDING'
-           AND (scheduled_for AT TIME ZONE 'America/Mexico_City')::date = $2::date`,
+           AND scheduled_date_local = $2::date`,
         [medicationId, todayStr]
       );
 
@@ -1389,7 +1596,7 @@ export class DoseClusteringService {
         tx
       );
       if (!beforeSnap) {
-        throw new Error("Medicamento no encontrado para restaurar.");
+        throw new DomainError("Medicamento no encontrado para restaurar.", 404);
       }
       await MedicationVersionService.ensureBaselineVersion(
         medicationId,
@@ -1466,7 +1673,7 @@ export class DoseClusteringService {
       );
       const deleted = res.rows[0];
       if (!deleted) {
-        throw new Error("Medicamento no encontrado para eliminar.");
+        throw new DomainError("Medicamento no encontrado para eliminar.", 404);
       }
 
       await GovernanceAuditService.log({
@@ -1522,8 +1729,15 @@ export class DoseClusteringService {
       intake_rule: IntakeConstraint;
       is_active?: boolean;
     },
-    actor = "Consola Clinica Web"
+    actorOrCtx: string | VersionActorContext = "Consola Clinica Web"
   ): Promise<IntakeCluster> {
+    const ctx = resolveContext(actorOrCtx);
+    if (ctx.role !== "ADMIN" && input.is_active === false) {
+      throw new DomainError(
+        "Solo el administrador puede desactivar bloques horarios.",
+        403
+      );
+    }
     const cluster = await withTransaction(async (tx) => {
       const pgTime = normalizePgTime(input.anchor_time);
       const res = await tx.query<IntakeCluster>(
@@ -1544,7 +1758,7 @@ export class DoseClusteringService {
       );
       const updated = res.rows[0];
       if (!updated) {
-        throw new Error("Bloque horario no encontrado.");
+        throw new DomainError("Bloque horario no encontrado.", 404);
       }
 
       await tx.query(
@@ -1560,7 +1774,7 @@ export class DoseClusteringService {
          SET scheduled_for = ((($2 || ' ' || $3)::timestamp) AT TIME ZONE 'America/Mexico_City')
          WHERE cluster_id = $1::uuid
            AND status = 'PENDING'
-           AND (scheduled_for AT TIME ZONE 'America/Mexico_City')::date = $2::date`,
+           AND scheduled_date_local = $2::date`,
         [clusterId, todayStr, pgTime]
       );
 
@@ -1570,7 +1784,7 @@ export class DoseClusteringService {
           entity_id: updated.id,
           entity_label: updated.label,
           action: "UPDATE",
-          actor,
+          actor: ctx.actor,
           summary: `Bloque horario "${updated.label}" actualizado a ${pgTime.slice(0, 5)} (${updated.intake_rule}).`,
         },
         tx
@@ -1604,13 +1818,24 @@ export class DoseClusteringService {
         [clusterId]
       );
 
+      await tx.query(
+        `DELETE FROM notification_queue
+         WHERE status IN ('QUEUED', 'SNOOZED')
+           AND (
+             (source_id = $1::uuid AND source_type IN ('MEDICATION_INTAKE', 'MISSED_INTAKE_ALERT'))
+             OR callback_action_payload LIKE ('ack_cluster:' || $1 || ':%')
+             OR callback_action_payload = ('ack_missed:' || $1)
+           )`,
+        [clusterId]
+      );
+
       const res = await tx.query<{ id: string; label: string }>(
         `DELETE FROM intake_clusters WHERE id = $1::uuid RETURNING id, label`,
         [clusterId]
       );
       const row = res.rows[0];
       if (!row) {
-        throw new Error("Bloque horario no encontrado.");
+        throw new DomainError("Bloque horario no encontrado.", 404);
       }
 
       await GovernanceAuditService.log(

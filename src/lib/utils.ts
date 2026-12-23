@@ -1,8 +1,17 @@
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
 
+export const CLINICAL_TIMEZONE = "America/Mexico_City";
+
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
+}
+
+export function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 }
 
 export function formatShortTime(timeStr: string | null | undefined): string {
@@ -15,6 +24,7 @@ export function formatDateTimeEs(isoStr: string | null | undefined): string {
   const date = new Date(isoStr);
   if (Number.isNaN(date.getTime())) return isoStr;
   return new Intl.DateTimeFormat("es-MX", {
+    timeZone: CLINICAL_TIMEZONE,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -26,9 +36,14 @@ export function formatDateTimeEs(isoStr: string | null | undefined): string {
 
 export function formatDateOnlyEs(isoStr: string | null | undefined): string {
   if (!isoStr) return "Sin fecha";
-  const date = new Date(isoStr);
+  const trimmed = isoStr.trim();
+  const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(trimmed);
+  const date = isDateOnly
+    ? new Date(`${trimmed}T12:00:00Z`)
+    : new Date(trimmed);
   if (Number.isNaN(date.getTime())) return isoStr;
   return new Intl.DateTimeFormat("es-MX", {
+    timeZone: CLINICAL_TIMEZONE,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -40,19 +55,14 @@ export function toLocalDateTimeInput(isoStr: string | null | undefined): string 
   if (Number.isNaN(date.getTime())) {
     return toLocalDateTimeInput(null);
   }
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, "0");
-  const d = String(date.getDate()).padStart(2, "0");
-  const hh = String(date.getHours()).padStart(2, "0");
-  const mm = String(date.getMinutes()).padStart(2, "0");
-  return `${y}-${m}-${d}T${hh}:${mm}`;
+  const parts = getClinicalDateParts(CLINICAL_TIMEZONE, date);
+  const hh = String(parts.hour).padStart(2, "0");
+  const mm = String(parts.minute).padStart(2, "0");
+  return `${parts.dateStr}T${hh}:${mm}`;
 }
 
 export function getLocalDateIso(date: Date = new Date()): string {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, "0");
-  const d = String(date.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
+  return getClinicalDateParts(CLINICAL_TIMEZONE, date).dateStr;
 }
 
 export interface ClinicalDateParts {
@@ -65,7 +75,7 @@ export interface ClinicalDateParts {
 }
 
 export function getClinicalDateParts(
-  timeZone = "America/Mexico_City",
+  timeZone = CLINICAL_TIMEZONE,
   now: Date = new Date()
 ): ClinicalDateParts {
   const dtf = new Intl.DateTimeFormat("en-CA", {
@@ -124,9 +134,20 @@ export function formatCurrencyMxn(amount: number | null | undefined): string {
 }
 
 export function getDaysUntil(isoStr: string): number {
-  const target = new Date(isoStr).getTime();
-  const now = Date.now();
-  return Math.ceil((target - now) / (1000 * 60 * 60 * 24));
+  const trimmed = isoStr.trim();
+  const targetDateStr = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+    ? trimmed
+    : (() => {
+        const d = new Date(trimmed);
+        return Number.isNaN(d.getTime())
+          ? trimmed.slice(0, 10)
+          : getClinicalDateParts(CLINICAL_TIMEZONE, d).dateStr;
+      })();
+  const todayDateStr = getClinicalDateParts(CLINICAL_TIMEZONE).dateStr;
+  const targetUtc = new Date(`${targetDateStr}T00:00:00Z`).getTime();
+  const todayUtc = new Date(`${todayDateStr}T00:00:00Z`).getTime();
+  if (Number.isNaN(targetUtc) || Number.isNaN(todayUtc)) return 0;
+  return Math.round((targetUtc - todayUtc) / 86400000);
 }
 
 export function parseOptionalNumberInput(

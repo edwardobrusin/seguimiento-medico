@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useState, type FormEvent, type ReactNode } from "react";
 import {
   AlertCircle,
   BellRing,
@@ -148,6 +148,49 @@ const PERMISSION_COLUMNS: Array<{
     adminOnly: true,
   },
 ];
+
+function decodeBasicEntities(text: string): string {
+  return text
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function renderSafeBotPreview(raw: string): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  const tokenRegex = /<(b|code)>([\s\S]*?)<\/\1>/gi;
+  let lastIndex = 0;
+  let keyIdx = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = tokenRegex.exec(raw)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(decodeBasicEntities(raw.slice(lastIndex, match.index)));
+    }
+    const tag = match[1].toLowerCase();
+    const inner = decodeBasicEntities(match[2]);
+    if (tag === "b") {
+      nodes.push(
+        <strong key={`b-${keyIdx++}`} className="font-bold text-white">
+          {inner}
+        </strong>
+      );
+    } else {
+      nodes.push(
+        <code key={`c-${keyIdx++}`} className="text-[#38BDF8]">
+          {inner}
+        </code>
+      );
+    }
+    lastIndex = match.index + match[0].length;
+  }
+
+  if (lastIndex < raw.length) {
+    nodes.push(decodeBasicEntities(raw.slice(lastIndex)));
+  }
+
+  return nodes;
+}
 
 export function TelegramConfigView({
   snapshot,
@@ -1398,8 +1441,9 @@ export function TelegramConfigView({
           className={cn(
             "p-4 rounded-[6px] bg-[#0F172A] text-[#F8FAFC] font-mono text-[13px] whitespace-pre-wrap leading-relaxed"
           )}
-          dangerouslySetInnerHTML={{ __html: previewHtml ?? "" }}
-        />
+        >
+          {renderSafeBotPreview(previewHtml ?? "")}
+        </div>
       </ClinicalModal>
     </div>
   );

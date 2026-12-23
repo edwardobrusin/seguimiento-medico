@@ -1,4 +1,10 @@
-import { getDbMode, query, withTransaction } from "../src/lib/db/client";
+import {
+  closeDbForTests,
+  getDbMode,
+  initializeDatabaseSchemaAndSeed,
+  query,
+  withTransaction,
+} from "../src/lib/db/client";
 import { seedClinicalDatabaseIfEmpty } from "../src/lib/db/seed";
 import { formatActiveDaysLabel } from "../src/lib/periodicity";
 import { getCommandCenterSnapshot } from "../src/lib/services/command-center.service";
@@ -9,6 +15,7 @@ const PLACEHOLDER_CHAT_IDS = new Set(["100100001", "100100002", "100100003"]);
 async function resetAndSeed() {
   console.log("=== REINICIO LIMPIO Y POBLACION DE BASE CLINICA ===");
   console.log(`Modo de Base de Datos: ${getDbMode()}`);
+  await initializeDatabaseSchemaAndSeed();
 
   const existingRecipientsRes = await query<{
     full_name: string;
@@ -44,6 +51,7 @@ async function resetAndSeed() {
     "patient_profile",
     "care_providers",
     "alert_monitoring_settings",
+    "auth_login_attempts",
     "auth_users",
     "telegram_recipients",
   ];
@@ -151,9 +159,12 @@ async function resetAndSeed() {
     `\nPlan Quincenal calculado: ${plan.buckets.length} quincenas | Gasto mensual proyectado: $${plan.summary.monthly_run_rate_total}`
   );
   console.log("=== BASE DE DATOS LISTA ===");
+  await closeDbForTests();
+  process.exit(0);
 }
 
-resetAndSeed().catch((err) => {
+resetAndSeed().catch(async (err) => {
   console.error("Error en reset-and-seed:", err);
+  await closeDbForTests().catch(() => {});
   process.exit(1);
 });

@@ -1,3 +1,4 @@
+import { DomainError } from "@/lib/api-error";
 import { query, withTransaction, type DbExecutor } from "@/lib/db/client";
 import { INTAKE_RULE_LABEL, FREQUENCY_TYPE_LABEL } from "@/lib/clinical-labels";
 import {
@@ -6,7 +7,7 @@ import {
   formatActiveDaysLabel,
   normalizeActiveDays,
 } from "@/lib/periodicity";
-import { getClinicalDateParts } from "@/lib/utils";
+import { escapeHtml, getClinicalDateParts } from "@/lib/utils";
 import type {
   IntakeConstraint,
   MedFrequencyType,
@@ -293,6 +294,10 @@ export class MedicationVersionService {
     executor: QueryExecutor = { query }
   ): Promise<void> {
     if (!snapshotBeforeMutation) return;
+    await executor.query(
+      `SELECT id FROM medications WHERE id = $1::uuid FOR UPDATE`,
+      [medicationId]
+    );
     const countRes = await executor.query<{ count: string }>(
       `SELECT COUNT(*)::text AS count
        FROM medication_versions
@@ -312,7 +317,8 @@ export class MedicationVersionService {
          $1::uuid, 1, 'INITIAL_BASELINE',
          'SYSTEM', 'Sistema', 'Version base inicial previa a modificaciones.',
          '[]'::jsonb, $2::jsonb, TRUE, NOW()
-       )`,
+       )
+       ON CONFLICT (medication_id, version_number) DO NOTHING`,
       [medicationId, JSON.stringify(snapshotBeforeMutation)]
     );
   }
@@ -328,6 +334,10 @@ export class MedicationVersionService {
     },
     executor: QueryExecutor = { query }
   ): Promise<MedicationVersionItem> {
+    await executor.query(
+      `SELECT id FROM medications WHERE id = $1::uuid FOR UPDATE`,
+      [params.medicationId]
+    );
     const nextRes = await executor.query<{ next_ver: number }>(
       `SELECT (COALESCE(MAX(version_number), 0) + 1)::int AS next_ver
        FROM medication_versions
@@ -387,14 +397,14 @@ export class MedicationVersionService {
                 .slice(0, 6)
                 .map(
                   (d) =>
-                    `- ${d.label}: ${d.before} -> ${d.after}`
+                    `- ${escapeHtml(d.label)}: ${escapeHtml(d.before)} -&gt; ${escapeHtml(d.after)}`
                 )
                 .join("\n")
-            : `- ${params.summary}`;
+            : `- ${escapeHtml(params.summary)}`;
         const msg = [
           `<b>[CAMBIO REGISTRADO POR PACIENTE]</b>`,
-          `Medicamento: <b>${params.afterSnapshot.name}</b> (Version v${nextVersion})`,
-          `Origen: ${params.context.actor}`,
+          `Medicamento: <b>${escapeHtml(params.afterSnapshot.name)}</b> (Version v${nextVersion})`,
+          `Origen: ${escapeHtml(params.context.actor)}`,
           "----------------------------------------",
           diffLines,
           "----------------------------------------",
@@ -451,7 +461,7 @@ export class MedicationVersionService {
     );
     const updated = res.rows[0];
     if (!updated) {
-      throw new Error("Version de medicamento no encontrada.");
+      throw new DomainError("Version de medicamento no encontrada.", 404);
     }
     await GovernanceAuditService.log({
       entity_type: "MEDICATION_VERSION",
@@ -483,13 +493,13 @@ export class MedicationVersionService {
       );
       const targetRow = targetRes.rows[0];
       if (!targetRow) {
-        throw new Error("La version solicitada no existe para este medicamento.");
+        throw new DomainError("La version solicitada no existe para este medicamento.", 404);
       }
 
       const targetSnap = parseSnapshotJson(targetRow.snapshot_json);
       const beforeSnap = await this.buildMedicationSnapshot(medicationId, tx);
       if (!beforeSnap) {
-        throw new Error("Medicamento no encontrado.");
+        throw new DomainError("Medicamento no encontrado.", 404);
       }
 
       const activeDays = normalizeActiveDays(targetSnap.active_days);

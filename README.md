@@ -182,13 +182,15 @@ AUTH_PATIENT_PASSWORD=Salud2026
 
 `AUTH_SESSION_SECRET` es **obligatoria en produccion (Vercel)** para firmar cookies HMAC-SHA256 (`clinical_session`).
 
-### Compatibilidad con Vercel Hobby (`vercel.json`)
+### Compatibilidad con Vercel Hobby y Optimizacion de Compute en Neon (`vercel.json`)
 
 - El archivo `vercel.json` fija `"regions": ["iad1"]` y **no declara la clave `"crons"`** para evitar las restricciones del plan Hobby de Vercel.
-- Para despachar la cola de Telegram cada 60 segundos en produccion, configura un servicio externo gratuito (como `cron-job.org` o Cloudflare Workers) apuntando a:
-  - **URL**: `https://<tu-dominio>.vercel.app/api/cron/dispatch`
-  - **Metodo**: `GET` o `POST`
-  - **Header**: `Authorization: Bearer <CRON_SECRET>`
+- Para permitir que Neon entre en Scale-to-Zero durante la madrugada y entre ventanas clinicas, configura **4 jobs por ventanas** en un servicio gratuito como `cron-job.org` con zona horaria **`America/Mexico_City`**, metodo `GET` (o `POST`), timeout `15s` y cabecera `Authorization: Bearer <CRON_SECRET>` apuntando a `https://<tu-dominio>.vercel.app/api/cron/dispatch`:
+  1. **Bloques y tolerancias de snooze:** `0,16,32 8,15,21 * * *` (`08:00/16/32`, `15:00/16/32`, `21:00/16/32`).
+  2. **Auditoria de bloques no tomados (+60 min):** `1 9,16,22 * * *` (`09:01`, `16:01`, `22:01`).
+  3. **Barrido de mediodia (citas, estudios y temas):** `0 12 * * *` (`12:00`).
+  4. **Reporte semanal de comportamiento (Admin):** `0 20 * * 0` (Domingos `20:00`).
+- Las alertas inmediatas `PATIENT_CHANGE_ALERT` y `RESTOCK_ALERT` generadas tras mutaciones web o por webhook de Telegram se entregan de forma no bloqueante con `after()` de Next.js mediante `TelegramNotificationService.dispatchDueQueueOnly()`, aprovechando que Neon ya esta activa sin requerir polling cada 60 segundos.
 
 ---
 

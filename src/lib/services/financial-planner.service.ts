@@ -1,4 +1,6 @@
+import { DomainError } from "@/lib/api-error";
 import { query, withTransaction } from "@/lib/db/client";
+import { getClinicalDateParts } from "@/lib/utils";
 import type {
   ClinicalEventItem,
   ExpenseCategory,
@@ -91,6 +93,7 @@ export interface ExecutePlannedPurchaseInput {
   provider_or_pharmacy?: string | null;
   payment_method?: string | null;
   notes?: string | null;
+  idempotency_key?: string | null;
 }
 
 function toIsoStringSafe(value: unknown): string {
@@ -98,8 +101,30 @@ function toIsoStringSafe(value: unknown): string {
   return String(value ?? "");
 }
 
-function toIsoDate(d: Date): string {
-  return d.toISOString().slice(0, 10);
+function toCdmxIsoDate(d: Date): string {
+  return getClinicalDateParts("America/Mexico_City", d).dateStr;
+}
+
+function toEventCdmxDate(value: unknown): string {
+  if (value instanceof Date) {
+    return toCdmxIsoDate(value);
+  }
+  const str = String(value ?? "").trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+    return str;
+  }
+  const parsed = new Date(str);
+  if (!Number.isNaN(parsed.getTime())) {
+    return toCdmxIsoDate(parsed);
+  }
+  return str.slice(0, 10);
+}
+
+function formatUtcDate(d: Date): string {
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
 }
 
 function parseUtcDate(isoDate: string): Date {
@@ -111,7 +136,7 @@ function parseUtcDate(isoDate: string): Date {
 function addDaysIso(isoDate: string, days: number): string {
   const dt = parseUtcDate(isoDate);
   dt.setUTCDate(dt.getUTCDate() + Math.round(days));
-  return toIsoDate(dt);
+  return formatUtcDate(dt);
 }
 
 function diffDaysIso(fromIso: string, toIso: string): number {
@@ -366,8 +391,19 @@ export class FinancialPlannerService {
   static async updateExpense(
     expenseId: string,
     input: CreateExpenseInput,
-    actor = "Consola Clinica Web"
+    actor = "Consola Clinica Web",
+    options?: { role?: "ADMIN" | "PATIENT" }
   ): Promise<MedicalExpense> {
+    if (
+      options?.role &&
+      options.role !== "ADMIN" &&
+      input.status === "CANCELLED"
+    ) {
+      throw new DomainError(
+        "Solo el administrador puede cancelar gastos clinicos.",
+        403
+      );
+    }
     return withTransaction(async (tx) => {
       const expenseDate = input.expense_date.slice(0, 10);
       const qLabel = input.quincena_label?.trim() || inferQuincenaLabel(expenseDate);
@@ -420,7 +456,7 @@ export class FinancialPlannerService {
 
       const updated = res.rows[0];
       if (!updated) {
-        throw new Error("Gasto medico no encontrado.");
+        throw new DomainError("Gasto medico no encontrado.", 404);
       }
 
       await GovernanceAuditService.log(
@@ -450,7 +486,7 @@ export class FinancialPlannerService {
       );
       const deleted = res.rows[0];
       if (!deleted) {
-        throw new Error("Gasto medico no encontrado.");
+        throw new DomainError("Gasto medico no encontrado.", 404);
       }
 
       await GovernanceAuditService.log(
@@ -493,12 +529,30 @@ export class FinancialPlannerService {
            daily_consumption_rate::float8 AS daily_consumption_rate,
            days_of_supply_remaining::float8 AS days_of_supply_remaining
          FROM medications
-         WHERE id = $1::uuid`,
+         WHERE id = $1::uuid
+         FOR UPDATE`,
         [input.medication_id]
       );
       const medPrev = medPrevRes.rows[0];
       if (!medPrev) {
-        throw new Error("Medicamento no encontrado para registrar compra.");
+        throw new DomainError("Medicamento no encontrado para registrar compra.", 404);
+      }
+
+      const idempKey = input.idempotency_key?.trim() || null;
+      if (idempKey) {
+        const dupAuditRes = await tx.query<{ id: string }>(
+          `SELECT id
+           FROM governance_audit_logs
+           WHERE entity_type = 'MEDICATION'
+             AND entity_id = $1
+             AND action = 'PURCHASE_EXECUTED'
+             AND metadata->>'idempotency_key' = $2
+           LIMIT 1`,
+          [input.medication_id, idempKey]
+        );
+        if (dupAuditRes.rows.length > 0) {
+          throw new DomainError("Esta compra ya fue registrada previamente.", 409);
+        }
       }
 
       const beforeSnap = await MedicationVersionService.buildMedicationSnapshot(
@@ -571,7 +625,9 @@ export class FinancialPlannerService {
         [input.medication_id, actor]
       );
 
-      const purchaseDate = (input.purchase_date || new Date().toISOString()).slice(0, 10);
+      const purchaseDate = input.purchase_date
+        ? input.purchase_date.slice(0, 10)
+        : toCdmxIsoDate(new Date());
       const qLabel = input.quincena_label?.trim() || inferQuincenaLabel(purchaseDate);
 
       const expRes = await tx.query<MedicalExpense>(
@@ -634,6 +690,7 @@ export class FinancialPlannerService {
           action: "PURCHASE_EXECUTED",
           actor,
           summary: `Compra ejecutada: +${unitsAdded} ${updatedMed.presentation} de "${updatedMed.name}" por $${expense.amount.toFixed(2)} MXN.`,
+          ...(idempKey ? { metadata: { idempotency_key: idempKey } } : {}),
         },
         tx
       );
@@ -677,7 +734,7 @@ export class FinancialPlannerService {
     referenceDate: Date = new Date()
   ): FinancialPlanSnapshot {
     const settings = settingsInput ?? DEFAULT_FINANCIAL_SETTINGS;
-    const refIso = toIsoDate(referenceDate);
+    const refIso = toCdmxIsoDate(referenceDate);
     const buckets = generatePaydayBuckets(settings, refIso);
 
     if (buckets.length === 0) {
@@ -714,7 +771,7 @@ export class FinancialPlannerService {
         const cost = Number(evt.estimated_cost ?? 0);
         if (!Number.isFinite(cost) || cost <= 0) continue;
 
-        const evtDate = toIsoStringSafe(evt.event_datetime).slice(0, 10);
+        const evtDate = toEventCdmxDate(evt.event_datetime);
         if (evtDate > horizonEndIso) continue;
 
         let targetIdx = buckets.findIndex(
@@ -923,7 +980,7 @@ export class FinancialPlannerService {
         monthlyEventsRunRate += (cost / evt.recurrence_interval_days) * 30;
       } else {
         // Evento unico dentro de los proximos 365 dias prorrateado o contado si es < 30d
-        const daysAway = diffDaysIso(refIso, toIsoStringSafe(evt.event_datetime).slice(0, 10));
+        const daysAway = diffDaysIso(refIso, toEventCdmxDate(evt.event_datetime));
         if (daysAway >= 0 && daysAway <= 30) {
           monthlyEventsRunRate += cost;
         }

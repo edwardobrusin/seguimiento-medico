@@ -311,8 +311,8 @@ export function PatientDossierView({
       setUserError("Usuario y nombre visible son obligatorios.");
       return;
     }
-    if (uPassword.trim() && uPassword.trim().length < 6) {
-      setUserError("La nueva contrasena debe tener al menos 6 caracteres.");
+    if (uPassword.trim() && uPassword.trim().length < 10) {
+      setUserError("La nueva contrasena debe tener al menos 10 caracteres.");
       return;
     }
     setSavingUser(true);
@@ -1364,7 +1364,7 @@ export function PatientDossierView({
                 type="password"
                 value={uPassword}
                 onChange={(e) => setUPassword(e.target.value)}
-                placeholder="Minimo 6 caracteres"
+                placeholder="Minimo 10 caracteres"
                 className="clinical-input w-full border border-[#CBD5E1] px-3 font-mono text-[14px]"
               />
             </div>

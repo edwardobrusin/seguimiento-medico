@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getActorLabel, requireAdmin, requireSession } from "@/lib/auth/session";
+import { AuthError, getActorLabel, requireSession } from "@/lib/auth/session";
 import { formatApiError } from "@/lib/api-error";
 import { FollowUpTopicsService } from "@/lib/services/follow-up-topics.service";
 import { NO_STORE_HEADERS, safeRevalidateHome } from "@/lib/vercel-cache";
@@ -86,13 +86,19 @@ const topicActionSchema = z.discriminatedUnion("action", [
 
 export async function POST(req: Request) {
   try {
+    const session = await requireSession();
     const raw = await req.json();
     const body = topicActionSchema.parse(raw);
 
-    const session =
-      body.action === "delete_topic" || body.action === "delete_annotation"
-        ? await requireAdmin()
-        : await requireSession();
+    if (
+      (body.action === "delete_topic" || body.action === "delete_annotation") &&
+      session.role !== "ADMIN"
+    ) {
+      throw new AuthError(
+        403,
+        "No cuentas con autorizacion para realizar esta operacion."
+      );
+    }
     const actor = getActorLabel(session);
 
     if (body.action === "create_topic") {
@@ -143,7 +149,10 @@ export async function POST(req: Request) {
     if (body.action === "update_annotation") {
       const annotation = await FollowUpTopicsService.updateTopicAnnotation(
         body.annotation_id,
-        body,
+        {
+          ...body,
+          author: actor,
+        },
         actor
       );
       safeRevalidateHome();
@@ -189,7 +198,10 @@ export async function POST(req: Request) {
     }
 
     const annotation = await FollowUpTopicsService.addTopicAnnotation(
-      body,
+      {
+        ...body,
+        author: actor,
+      },
       actor
     );
     safeRevalidateHome();

@@ -1,5 +1,10 @@
 node_modules/
 .next/
 .pgdata/
-.env*.local
+.vercel/
+.env
+.env.*
+!.env.example
+tsconfig.tsbuildinfo
+skills/
 *.log

@@ -1,3 +1,8 @@
+CREATE OR REPLACE FUNCTION fn_escape_telegram_html(p_text TEXT)
+RETURNS TEXT AS $$
+    SELECT REPLACE(REPLACE(REPLACE(COALESCE(p_text, ''), '&', '&amp;'), '<', '&lt;'), '>', '&gt;');
+$$ LANGUAGE SQL IMMUTABLE;
+
 -- A. Descuento y Reembolso Atomico de Inventario + Alerta de Restock (Umbral <= 7 Dias)
 -- Respeta inventarios diferidos (current_stock IS NULL) y revierte stock si una toma TAKEN se revierte o elimina.
 CREATE OR REPLACE FUNCTION fn_process_medication_intake()
@@ -45,7 +50,7 @@ BEGIN
                 'LOW_STOCK_7D',
                 NOW(),
                 '[ALERTA DE RESTOCK CRITICO] ' || v_med_name,
-                'Inventario actual: ' || v_current_stock || ' (' || v_presentation || '). Cobertura estimada: ' || v_remaining_days || ' dias. Se requiere reabastecimiento inmediato.',
+                'Inventario actual: ' || v_current_stock || ' (' || fn_escape_telegram_html(v_presentation) || '). Cobertura estimada: ' || v_remaining_days || ' dias. Se requiere reabastecimiento inmediato.',
                 'ack_restock:' || NEW.medication_id,
                 'RESTOCK_' || NEW.medication_id || '_' || (NOW() AT TIME ZONE 'America/Mexico_City')::date
             ) ON CONFLICT (idempotency_key) DO NOTHING;
@@ -78,6 +83,8 @@ CREATE OR REPLACE FUNCTION fn_schedule_cascading_alerts(
     p_details TEXT,
     p_target_datetime TIMESTAMPTZ
 ) RETURNS VOID AS $$
+DECLARE
+    v_safe_details TEXT := fn_escape_telegram_html(p_details);
 BEGIN
     -- 1. Recordatorio 1 semana antes (-7 dias)
     IF p_target_datetime - INTERVAL '7 days' > NOW() THEN
@@ -85,7 +92,7 @@ BEGIN
         VALUES (
             p_source_type, p_source_id, '7_DAYS_BEFORE', p_target_datetime - INTERVAL '7 days',
             '[RECORDATORIO - 1 SEMANA ANTES] ' || p_title,
-            'Fecha programada: ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || COALESCE(p_details, ''),
+            'Fecha programada: ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || v_safe_details,
             'ack_notif:' || p_source_id || ':7D',
             p_source_type || '_' || p_source_id || '_7D_' || (p_target_datetime AT TIME ZONE 'America/Mexico_City')::date
         ) ON CONFLICT (idempotency_key) DO NOTHING;
@@ -97,7 +104,7 @@ BEGIN
         VALUES (
             p_source_type, p_source_id, '3_DAYS_BEFORE', p_target_datetime - INTERVAL '3 days',
             '[RECORDATORIO - 3 DIAS ANTES] ' || p_title,
-            'Fecha programada: ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || COALESCE(p_details, ''),
+            'Fecha programada: ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || v_safe_details,
             'ack_notif:' || p_source_id || ':3D',
             p_source_type || '_' || p_source_id || '_3D_' || (p_target_datetime AT TIME ZONE 'America/Mexico_City')::date
         ) ON CONFLICT (idempotency_key) DO NOTHING;
@@ -109,7 +116,7 @@ BEGIN
         VALUES (
             p_source_type, p_source_id, '1_DAY_BEFORE', p_target_datetime - INTERVAL '1 day',
             '[RECORDATORIO - 1 DIA ANTES] ' || p_title,
-            'Accion requerida para manana: ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || COALESCE(p_details, ''),
+            'Accion requerida para manana: ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || v_safe_details,
             'ack_notif:' || p_source_id || ':1D',
             p_source_type || '_' || p_source_id || '_1D_' || (p_target_datetime AT TIME ZONE 'America/Mexico_City')::date
         ) ON CONFLICT (idempotency_key) DO NOTHING;
@@ -120,7 +127,7 @@ BEGIN
     VALUES (
         p_source_type, p_source_id, 'DAY_OF', p_target_datetime,
         '[RECORDATORIO - HOY] ' || p_title,
-        'Programado para hoy: ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || COALESCE(p_details, ''),
+        'Programado para hoy: ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || v_safe_details,
         'ack_notif:' || p_source_id || ':0D',
         p_source_type || '_' || p_source_id || '_0D_' || (p_target_datetime AT TIME ZONE 'America/Mexico_City')::date
     ) ON CONFLICT (idempotency_key) DO NOTHING;

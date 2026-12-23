@@ -54,6 +54,10 @@ interface CommandCenterViewProps {
     status: IntakeStatus,
     observations?: string
   ) => Promise<void>;
+  onUpdateObservation: (
+    intakeLogId: string,
+    observations: string
+  ) => Promise<void>;
   onDeleteIntakeLog: (intakeLogId: string) => Promise<void>;
   onRestockMedication: (
     medicationId: string,
@@ -76,6 +80,7 @@ export function CommandCenterView({
   onSelectDate,
   onConfirmCluster,
   onUpdateIntakeLog,
+  onUpdateObservation,
   onDeleteIntakeLog,
   onRestockMedication,
   onGenerateTodayLogs,
@@ -156,7 +161,7 @@ export function CommandCenterView({
   async function handleSaveObservation(item: ClusterIntakeItem) {
     setBusyKey(`obs:${item.intake_log_id}`);
     try {
-      await onUpdateIntakeLog(item.intake_log_id, item.status, obsText.trim());
+      await onUpdateObservation(item.intake_log_id, obsText.trim());
       setEditingObsLogId(null);
       setObsText("");
     } catch {

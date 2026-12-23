@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import {
   Activity,
@@ -42,7 +43,11 @@ import {
 } from "./ClinicalEventsView";
 import { FollowUpTopicsView } from "./FollowUpTopicsView";
 import { PatientDossierView } from "./PatientDossierView";
-import { TelegramConfigView } from "./TelegramConfigView";
+
+const TelegramConfigView = dynamic(
+  () => import("./TelegramConfigView").then((m) => m.TelegramConfigView),
+  { ssr: false }
+);
 
 export type TabId =
   | "command"
@@ -78,21 +83,38 @@ export function ClinicalShell({
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const refreshAbortRef = useRef<AbortController | null>(null);
+  const lastSyncedAtRef = useRef<number>(Date.now());
+
+  useEffect(() => {
+    return () => {
+      refreshAbortRef.current?.abort();
+    };
+  }, []);
 
   const refreshSnapshot = useCallback(
     async (overrideDate?: string) => {
       const targetDate = overrideDate ?? selectedDate;
+      refreshAbortRef.current?.abort();
+      const controller = new AbortController();
+      refreshAbortRef.current = controller;
       setRefreshing(true);
       try {
         const res = await fetch(
           `/api/command-center?date=${encodeURIComponent(targetDate)}&_ts=${Date.now()}`,
-          { cache: "no-store" }
+          { cache: "no-store", signal: controller.signal }
         );
+        if (controller.signal.aborted) {
+          return;
+        }
         if (res.status === 401) {
           router.refresh();
           return;
         }
         const data = await res.json().catch(() => ({}));
+        if (controller.signal.aborted) {
+          return;
+        }
         if (!res.ok) {
           throw new Error(
             typeof data?.error === "string"
@@ -101,13 +123,20 @@ export function ClinicalShell({
           );
         }
         setSnapshot(data as CommandCenterSnapshot);
+        lastSyncedAtRef.current = Date.now();
         setSyncError(null);
       } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") {
+          return;
+        }
         setSyncError(
           err instanceof Error ? err.message : "Error de sincronizacion."
         );
       } finally {
-        setRefreshing(false);
+        if (refreshAbortRef.current === controller) {
+          refreshAbortRef.current = null;
+          setRefreshing(false);
+        }
       }
     },
     [selectedDate, router]
@@ -120,27 +149,19 @@ export function ClinicalShell({
     return () => clearTimeout(t);
   }, [syncMessage]);
 
-  // Polling inteligente solo cuando la pestana esta visible (despacho automatico exclusivo via /api/cron/dispatch)
+  // Sincronizacion al volver a la pestana con cooldown estricto de 3 min (permite Scale-to-Zero en Neon)
   useEffect(() => {
-    const refreshIfVisible = async () => {
-      if (document.visibilityState !== "visible") return;
-      try {
-        await refreshSnapshot();
-      } catch {
-        // Silencioso en segundo plano
-      }
-    };
-
-    const interval = setInterval(refreshIfVisible, 60000);
+    const VISIBILITY_SYNC_COOLDOWN_MS = 180_000;
     const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        void refreshIfVisible();
+      if (document.visibilityState !== "visible") return;
+      if (Date.now() - lastSyncedAtRef.current < VISIBILITY_SYNC_COOLDOWN_MS) {
+        return;
       }
+      void refreshSnapshot().catch(() => {});
     };
-    document.addEventListener("visibilitychange", onVisibilityChange);
 
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
-      clearInterval(interval);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [refreshSnapshot]);
@@ -262,6 +283,20 @@ export function ClinicalShell({
       });
       await refreshSnapshot();
     }, "Toma actualizada correctamente.");
+  }
+
+  async function handleUpdateIntakeObservation(
+    intakeLogId: string,
+    observations: string
+  ) {
+    return runMutation(async () => {
+      await postJson("/api/intakes/confirm", {
+        action: "update_observation",
+        intake_log_id: intakeLogId,
+        observations,
+      });
+      await refreshSnapshot();
+    }, "Nota clinica guardada sin alterar el estado de la toma.");
   }
 
   async function handleDeleteIntakeLog(intakeLogId: string) {
@@ -1239,6 +1274,7 @@ export function ClinicalShell({
             onSelectDate={handleSelectDate}
             onConfirmCluster={handleConfirmCluster}
             onUpdateIntakeLog={handleUpdateIntakeLog}
+            onUpdateObservation={handleUpdateIntakeObservation}
             onDeleteIntakeLog={handleDeleteIntakeLog}
             onRestockMedication={handleRestockMedication}
             onGenerateTodayLogs={handleGenerateTodayLogs}

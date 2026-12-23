@@ -1,3 +1,4 @@
+import { DomainError } from "@/lib/api-error";
 import { withTransaction } from "@/lib/db/client";
 import type { CareProvider, PatientProfile } from "@/lib/types/clinical";
 import { GovernanceAuditService } from "./governance-audit.service";
@@ -158,8 +159,15 @@ export class PatientDossierService {
   static async updateCareProvider(
     providerId: string,
     input: CareProviderInput,
-    actor = "Consola Clinica Web"
+    actor = "Consola Clinica Web",
+    options?: { role?: "ADMIN" | "PATIENT" }
   ): Promise<CareProvider> {
+    if (options?.role && options.role !== "ADMIN" && input.is_active === false) {
+      throw new DomainError(
+        "Solo el administrador puede desactivar especialistas o centros.",
+        403
+      );
+    }
     return withTransaction(async (tx) => {
       const res = await tx.query<CareProvider>(
         `UPDATE care_providers
@@ -194,7 +202,7 @@ export class PatientDossierService {
 
       const provider = res.rows[0];
       if (!provider) {
-        throw new Error("Especialista o proveedor no encontrado.");
+        throw new DomainError("Especialista o proveedor no encontrado.", 404);
       }
 
       await GovernanceAuditService.log(
@@ -223,7 +231,7 @@ export class PatientDossierService {
       );
       const deleted = res.rows[0];
       if (!deleted) {
-        throw new Error("Especialista o proveedor no encontrado.");
+        throw new DomainError("Especialista o proveedor no encontrado.", 404);
       }
 
       await GovernanceAuditService.log(

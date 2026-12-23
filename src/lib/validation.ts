@@ -56,11 +56,13 @@ export function optionalNullableDateStr() {
 }
 
 /**
- * Accepts nullable strings and treats empty string "" as null.
+ * Accepts nullable strings with an upper length guard and treats empty string "" as null.
  */
-export function optionalNullableString(maxLen?: number) {
-  const base = maxLen !== undefined ? z.string().max(maxLen) : z.string();
-  return z.preprocess(preprocessEmptyToNull, base.nullable().optional());
+export function optionalNullableString(maxLen = 4000) {
+  return z.preprocess(
+    preprocessEmptyToNull,
+    z.string().max(maxLen).nullable().optional()
+  );
 }
 
 /**

@@ -13,12 +13,22 @@ export interface LogAuditInput {
 
 type QueryExecutor = Pick<DbExecutor, "query">;
 
+const DEFAULT_AUDIT_EXECUTOR: QueryExecutor = { query };
+
 export class GovernanceAuditService {
   static async log(
     input: LogAuditInput,
-    executor: QueryExecutor = { query }
+    executor: QueryExecutor | DbExecutor = DEFAULT_AUDIT_EXECUTOR
   ): Promise<GovernanceAuditLog | null> {
+    const insideTx =
+      executor !== DEFAULT_AUDIT_EXECUTOR &&
+      "exec" in executor &&
+      typeof executor.exec === "function";
+
     try {
+      if (insideTx) {
+        await executor.query("SAVEPOINT sp_audit_log");
+      }
       const res = await executor.query<GovernanceAuditLog>(
         `INSERT INTO governance_audit_logs (
            entity_type, entity_id, entity_label, action, actor, summary, metadata
@@ -34,8 +44,18 @@ export class GovernanceAuditService {
           JSON.stringify(input.metadata ?? {}),
         ]
       );
+      if (insideTx) {
+        await executor.query("RELEASE SAVEPOINT sp_audit_log");
+      }
       return res.rows[0] ?? null;
     } catch {
+      if (insideTx) {
+        try {
+          await executor.query("ROLLBACK TO SAVEPOINT sp_audit_log");
+        } catch {
+          // Ignorar si la transaccion ya fue abortada
+        }
+      }
       // No interrumpir transaccion clinica principal si falla auditoria secundaria
       return null;
     }

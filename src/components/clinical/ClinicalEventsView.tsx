@@ -491,12 +491,10 @@ export function ClinicalEventsView({
                       </p>
                     )}
 
-                    {evt.cascade_alerts.length > 0 && (
+                    {isAdmin && evt.cascade_alerts.length > 0 && (
                       <div className="pt-1">
                         <p className="text-[12px] font-semibold text-[#475569] mb-1">
-                          {isAdmin
-                            ? "Linea de recordatorios en cascada (Telegram Bot: -7d, -3d, -1d, 0d)"
-                            : "Recordatorios programados (-7d, -3d, -1d, 0d)"}
+                          Linea de recordatorios en cascada (Telegram Bot: -7d, -3d, -1d, 0d)
                         </p>
                         <CascadeTimeline alerts={evt.cascade_alerts} />
                       </div>

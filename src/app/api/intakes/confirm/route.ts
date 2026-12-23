@@ -1,8 +1,9 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import { z } from "zod";
-import { getActorLabel, requireAdmin, requireSession } from "@/lib/auth/session";
+import { AuthError, getActorLabel, requireSession } from "@/lib/auth/session";
 import { formatApiError } from "@/lib/api-error";
 import { DoseClusteringService } from "@/lib/services/dose-clustering.service";
+import { TelegramNotificationService } from "@/lib/services/telegram-notification.service";
 import { NO_STORE_HEADERS, safeRevalidateHome } from "@/lib/vercel-cache";
 import { optionalNullableNumber, optionalNullableString } from "@/lib/validation";
 
@@ -25,6 +26,11 @@ const intakeActionSchema = z.discriminatedUnion("action", [
     observations: z.string().max(500).optional(),
   }),
   z.object({
+    action: z.literal("update_observation"),
+    intake_log_id: z.string().uuid(),
+    observations: z.string().max(500),
+  }),
+  z.object({
     action: z.literal("delete_log"),
     intake_log_id: z.string().uuid(),
   }),
@@ -43,13 +49,16 @@ const intakeActionSchema = z.discriminatedUnion("action", [
 
 export async function POST(req: Request) {
   try {
+    const session = await requireSession();
     const raw = await req.json();
     const body = intakeActionSchema.parse(raw);
 
-    const session =
-      body.action === "delete_log"
-        ? await requireAdmin()
-        : await requireSession();
+    if (body.action === "delete_log" && session.role !== "ADMIN") {
+      throw new AuthError(
+        403,
+        "No cuentas con autorizacion para eliminar registros de toma."
+      );
+    }
     const actor = getActorLabel(session);
 
     if (body.action === "confirm_cluster") {
@@ -59,6 +68,15 @@ export async function POST(req: Request) {
         actor
       );
       safeRevalidateHome();
+      if (result.restockTriggered.length > 0) {
+        after(async () => {
+          try {
+            await TelegramNotificationService.dispatchDueQueueOnly();
+          } catch {
+            // Entrega reactiva no bloqueante
+          }
+        });
+      }
       return NextResponse.json(
         { ok: true, ...result },
         { headers: NO_STORE_HEADERS }
@@ -71,6 +89,24 @@ export async function POST(req: Request) {
         body.status,
         actor,
         body.observations
+      );
+      safeRevalidateHome();
+      if (body.status === "TAKEN") {
+        after(async () => {
+          try {
+            await TelegramNotificationService.dispatchDueQueueOnly();
+          } catch {
+            // Entrega reactiva no bloqueante
+          }
+        });
+      }
+      return NextResponse.json({ ok: true }, { headers: NO_STORE_HEADERS });
+    }
+
+    if (body.action === "update_observation") {
+      await DoseClusteringService.updateIntakeObservation(
+        body.intake_log_id,
+        body.observations.trim() || null
       );
       safeRevalidateHome();
       return NextResponse.json({ ok: true }, { headers: NO_STORE_HEADERS });
@@ -104,6 +140,15 @@ export async function POST(req: Request) {
       }
     );
     safeRevalidateHome();
+    if (session.role === "PATIENT") {
+      after(async () => {
+        try {
+          await TelegramNotificationService.dispatchDueQueueOnly();
+        } catch {
+          // Entrega reactiva no bloqueante
+        }
+      });
+    }
     return NextResponse.json(
       { ok: true, medication },
       { headers: NO_STORE_HEADERS }

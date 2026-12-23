@@ -2,8 +2,23 @@ process.env.FORCE_PGLITE = "1";
 
 import { closeDbForTests, getDbMode, query, withTransaction } from "../src/lib/db/client";
 import { seedClinicalDatabaseIfEmpty } from "../src/lib/db/seed";
-import { createSessionToken, verifySessionToken } from "../src/lib/auth/session";
-import { optionalNullableNumber } from "../src/lib/validation";
+import { verifyPassword } from "../src/lib/auth/password";
+import { ensureDefaultAuthUsers } from "../src/lib/auth/seed-users";
+import {
+  createSessionToken,
+  validateSessionAgainstDb,
+  verifySessionToken,
+} from "../src/lib/auth/session";
+import { DomainError, formatApiError } from "../src/lib/api-error";
+import {
+  formatDateOnlyEs,
+  getClinicalDateParts,
+  getDaysUntil,
+} from "../src/lib/utils";
+import { optionalNullableNumber, optionalNullableString } from "../src/lib/validation";
+import { POST as medicationsPost } from "../src/app/api/medications/route";
+import { POST as topicsPost } from "../src/app/api/topics/route";
+import { GovernanceAuditService } from "../src/lib/services/governance-audit.service";
 import { z } from "zod";
 import {
   calculateEffectiveDailyRate,
@@ -49,6 +64,7 @@ async function runVerification() {
          patient_profile,
          care_providers,
          alert_monitoring_settings,
+         auth_login_attempts,
          auth_users,
          telegram_recipients
        RESTART IDENTITY CASCADE`
@@ -1162,13 +1178,1294 @@ async function runVerification() {
     Array.isArray(dispatchRes.errors),
     "dispatchQueuedNotifications debe incluir detalle estructurado errors"
   );
-
-  await closeDbForTests();
   console.log(
     "  OK: Persistencia round-trip en los 6 modulos, guard de produccion, rol dinamico y despachador verificados."
   );
 
-  console.log("\n=== TODAS LAS PRUEBAS (T1 - T11) PASARON EXITOSAMENTE ===");
+  // T12: Generacion autonoma diaria en cron + cobertura de medicamentos sin bloque (AUD-01)
+  console.log(
+    "\n[T12] Verificando generacion autonoma diaria en cron y soporte a cluster_id IS NULL..."
+  );
+  const separateMed = await DoseClusteringService.createOrUpdateMedication(
+    {
+      name: "Levotiroxina Separada T12",
+      active_ingredient: "Levotiroxina",
+      presentation: "Tableta",
+      units_per_package: 30,
+      package_price: 220,
+      dose_amount: 1,
+      current_stock: 30,
+      frequency_type: "DAILY_SLOTS",
+      frequency_value: 1,
+      tolerance_window_mins: 30,
+      intake_rule: "SEPARATE_FROM_OTHERS",
+      ideal_times: ["06:00:00"],
+    },
+    { role: "ADMIN", actor: "T12 Verifier" }
+  );
+  const todayCdmx = getClinicalDateParts("America/Mexico_City").dateStr;
+  await query(`DELETE FROM notification_queue`);
+  await query(`DELETE FROM intake_logs`);
+
+  await TelegramNotificationService.dispatchQueuedNotifications();
+
+  const todayLogsRes = await query<{ id: string; cluster_id: string | null }>(
+    `SELECT id, cluster_id
+     FROM intake_logs
+     WHERE (scheduled_for AT TIME ZONE 'America/Mexico_City')::date = $1::date`,
+    [todayCdmx]
+  );
+  assert(
+    todayLogsRes.rows.length > 0,
+    "T12: dispatchQueuedNotifications debe generar automaticamente los intake_logs del dia sin abrir web"
+  );
+  const unclusteredLogRes = await query<{ id: string }>(
+    `SELECT id
+     FROM intake_logs
+     WHERE medication_id = $1::uuid
+       AND cluster_id IS NULL
+       AND (scheduled_for AT TIME ZONE 'America/Mexico_City')::date = $2::date
+     LIMIT 1`,
+    [separateMed.id, todayCdmx]
+  );
+  assert(
+    unclusteredLogRes.rows.length === 1,
+    "T12: medicamento SEPARATE_FROM_OTHERS debe generar intake_log con cluster_id IS NULL"
+  );
+  const unclusteredNotifRes = await query<{
+    id: string;
+    callback_action_payload: string | null;
+  }>(
+    `SELECT id, callback_action_payload
+     FROM notification_queue
+     WHERE source_type = 'MEDICATION_INTAKE'
+       AND source_id = $1::uuid
+     LIMIT 1`,
+    [unclusteredLogRes.rows[0].id]
+  );
+  assert(
+    unclusteredNotifRes.rows.length === 1 &&
+      unclusteredNotifRes.rows[0].callback_action_payload ===
+        `ack_log:${unclusteredLogRes.rows[0].id}`,
+    "T12: medicamento con cluster_id IS NULL debe encolar alerta MEDICATION_INTAKE con ack_log"
+  );
+  await DoseClusteringService.deleteMedicationPermanently(separateMed.id);
+  console.log(
+    "  OK: Generacion autonoma diaria en cron y alertas para medicamentos sin bloque verificadas."
+  );
+
+  // T14: Despacho acotado (LIMIT 10), locked_until limpio y persistencia por fila (AUD-03)
+  console.log(
+    "\n[T14] Verificando despacho desacoplado, lote LIMIT 10 y liberacion de locked_until..."
+  );
+  await query(
+    `UPDATE notification_queue SET status = 'ACKNOWLEDGED' WHERE status = 'QUEUED'`
+  );
+  for (let i = 0; i < 11; i += 1) {
+    await query(
+      `INSERT INTO notification_queue (
+         source_type, source_id, stage, trigger_at, status,
+         title, message, callback_action_payload, idempotency_key
+       ) VALUES (
+         'CLINICAL_EVENT', $1::uuid, 'DAY_OF',
+         NOW() - INTERVAL '2 days' - make_interval(mins => $2::integer), 'QUEUED',
+         $3, 'Mensaje de prueba T14', $4, $5
+       )`,
+      [
+        "00000000-0000-0000-0000-000000000101",
+        20 - i,
+        `Evento T14 #${i + 1}`,
+        `ack_notif:t14:${i + 1}`,
+        `T14_OK_${i + 1}_${Date.now()}`,
+      ]
+    );
+  }
+  await query(
+    `UPDATE telegram_recipients SET receive_change_alerts = FALSE`
+  );
+  await query(
+    `INSERT INTO notification_queue (
+       source_type, source_id, stage, trigger_at, status,
+       title, message, callback_action_payload, idempotency_key
+     ) VALUES (
+       'PATIENT_CHANGE_ALERT', $1::uuid, 'EXACT_TIME',
+       NOW() - INTERVAL '2 days' - INTERVAL '30 minutes', 'QUEUED',
+       'Fallo controlado T14', 'Sin destinatarios habilitados', NULL, $2
+     )`,
+    [
+      "00000000-0000-0000-0000-000000000102",
+      `T14_FAIL_${Date.now()}`,
+    ]
+  );
+
+  const t14Pass1 =
+    await TelegramNotificationService.dispatchQueuedNotifications();
+  const stillQueuedRes = await query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count
+     FROM notification_queue
+     WHERE idempotency_key LIKE 'T14_%'
+       AND status = 'QUEUED'`
+  );
+  const lockedRes = await query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count
+     FROM notification_queue
+     WHERE idempotency_key LIKE 'T14_%'
+       AND locked_until IS NOT NULL`
+  );
+  assert(
+    t14Pass1.dispatched === 9 &&
+      t14Pass1.failed >= 1 &&
+      Number(stillQueuedRes.rows[0]?.count ?? 0) === 3,
+    `T14: debe procesar maximo 10 filas por lote (9 enviadas, 1 fallida, 2 excedentes + 1 fallida QUEUED; obtuvo dispatched=${t14Pass1.dispatched}, failed=${t14Pass1.failed})`
+  );
+  assert(
+    Number(lockedRes.rows[0]?.count ?? 0) === 0,
+    "T14: todas las filas procesadas deben liberar locked_until = NULL al terminar"
+  );
+  const failedRowRes = await query<{ retry_count: number; status: string }>(
+    `SELECT retry_count, status
+     FROM notification_queue
+     WHERE source_type = 'PATIENT_CHANGE_ALERT'
+       AND idempotency_key LIKE 'T14_FAIL_%'
+     LIMIT 1`
+  );
+  assert(
+    failedRowRes.rows[0]?.retry_count === 1 &&
+      failedRowRes.rows[0]?.status === "QUEUED",
+    "T14: fallo aislado en una fila no debe revertir filas enviadas ni bloquear su retry_count"
+  );
+  await query(`DELETE FROM notification_queue WHERE idempotency_key LIKE 'T14_%'`);
+  await query(
+    `UPDATE telegram_recipients SET receive_change_alerts = TRUE WHERE UPPER(role) != 'PATIENT'`
+  );
+  console.log(
+    "  OK: Lote LIMIT 10, aislamiento de fallos y limpieza de locked_until verificados."
+  );
+
+  // T16: Revocacion de sesion, aislamiento de AUTH_SESSION_SECRET, rate limit y DomainError (AUD-05, AUD-06, AUD-11, AUD-12)
+  console.log(
+    "\n[T16] Verificando revocacion de sesion, aislamiento de secretos, rate limit y DomainError..."
+  );
+  const patientBeforeRot = await AuthService.authenticateUser(
+    "papa",
+    "Salud2026"
+  );
+  assert(patientBeforeRot, "T16: papa debe autenticar antes de rotar clave");
+  const tokenBeforeRot = createSessionToken(patientBeforeRot);
+  const parsedBeforeRot = verifySessionToken(tokenBeforeRot);
+  assert(
+    parsedBeforeRot && (await validateSessionAgainstDb(parsedBeforeRot)) !== null,
+    "T16: token recien emitido debe validar contra DB"
+  );
+
+  // Intentar clave corta (< 10 chars) debe fallar con DomainError
+  let shortPassRejected = false;
+  try {
+    await AuthService.updateAuthUser(
+      patientBeforeRot.id,
+      { new_password: "123456789" },
+      "T16 Verifier"
+    );
+  } catch (err) {
+    shortPassRejected = err instanceof DomainError;
+  }
+  assert(
+    shortPassRejected,
+    "T16: AuthService.updateAuthUser debe rechazar contrasenas < 10 caracteres con DomainError"
+  );
+
+  // Rotar contrasena valida (10+ chars) debe incrementar session_version y revocar token previo
+  await AuthService.updateAuthUser(
+    patientBeforeRot.id,
+    { new_password: "NuevaClaveSegura2026!" },
+    "T16 Verifier"
+  );
+  assert(
+    (await validateSessionAgainstDb(parsedBeforeRot)) === null,
+    "T16: token emitido antes de cambiar contrasena debe quedar revocado inmediatamente"
+  );
+
+  const patientAfterRot = await AuthService.authenticateUser(
+    "papa",
+    "NuevaClaveSegura2026!"
+  );
+  assert(
+    patientAfterRot &&
+      patientAfterRot.sessionVersion === patientBeforeRot.sessionVersion + 1,
+    "T16: session_version debe incrementarse al cambiar contrasena"
+  );
+  const tokenAfterRot = createSessionToken(patientAfterRot);
+  const parsedAfterRot = verifySessionToken(tokenAfterRot);
+  assert(
+    parsedAfterRot && (await validateSessionAgainstDb(parsedAfterRot)) !== null,
+    "T16: nuevo token con session_version actualizada debe validar contra DB"
+  );
+
+  // Desactivar is_active = FALSE debe revocar de inmediato
+  await query(`UPDATE auth_users SET is_active = FALSE WHERE id = $1::uuid`, [
+    patientAfterRot.id,
+  ]);
+  assert(
+    (await validateSessionAgainstDb(parsedAfterRot)) === null,
+    "T16: desactivar is_active = FALSE debe revocar la sesion inmediatamente"
+  );
+  await query(`UPDATE auth_users SET is_active = TRUE WHERE id = $1::uuid`, [
+    patientAfterRot.id,
+  ]);
+
+  // Aislamiento de AUTH_SESSION_SECRET: no usar CRON_SECRET ni TELEGRAM_WEBHOOK_SECRET
+  const prevVercelT16 = process.env.VERCEL;
+  const prevSessSec = process.env.AUTH_SESSION_SECRET;
+  const prevCronSec = process.env.CRON_SECRET;
+  const prevWhSec = process.env.TELEGRAM_WEBHOOK_SECRET;
+  let secretIsolationThrew = false;
+  try {
+    process.env.VERCEL = "1";
+    delete process.env.AUTH_SESSION_SECRET;
+    process.env.CRON_SECRET = "cron-secret-should-never-sign-sessions";
+    process.env.TELEGRAM_WEBHOOK_SECRET = "wh-secret-should-never-sign-sessions";
+    createSessionToken(patientAfterRot);
+  } catch (err) {
+    secretIsolationThrew =
+      err instanceof Error && err.message.includes("AUTH_SESSION_SECRET");
+  } finally {
+    if (prevVercelT16 === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercelT16;
+    if (prevSessSec === undefined) delete process.env.AUTH_SESSION_SECRET;
+    else process.env.AUTH_SESSION_SECRET = prevSessSec;
+    if (prevCronSec === undefined) delete process.env.CRON_SECRET;
+    else process.env.CRON_SECRET = prevCronSec;
+    if (prevWhSec === undefined) delete process.env.TELEGRAM_WEBHOOK_SECRET;
+    else process.env.TELEGRAM_WEBHOOK_SECRET = prevWhSec;
+  }
+  assert(
+    secretIsolationThrew,
+    "T16: produccion sin AUTH_SESSION_SECRET debe rechazar fallback a CRON_SECRET/TELEGRAM_WEBHOOK_SECRET"
+  );
+
+  // Bloqueo de credenciales por defecto en produccion cuando auth_users esta vacia
+  const prevVercelSeed = process.env.VERCEL;
+  const prevAdminPassEnv = process.env.AUTH_ADMIN_PASSWORD;
+  let prodSeedBlocked = false;
+  try {
+    await withTransaction(async (tx) => {
+      await tx.query(`DELETE FROM auth_users`);
+      process.env.VERCEL = "1";
+      delete process.env.AUTH_ADMIN_PASSWORD;
+      try {
+        await ensureDefaultAuthUsers(tx);
+      } catch (err) {
+        prodSeedBlocked =
+          err instanceof Error && err.message.includes("CONFIG_ERROR:");
+      } finally {
+        if (prevVercelSeed === undefined) delete process.env.VERCEL;
+        else process.env.VERCEL = prevVercelSeed;
+        if (prevAdminPassEnv === undefined) delete process.env.AUTH_ADMIN_PASSWORD;
+        else process.env.AUTH_ADMIN_PASSWORD = prevAdminPassEnv;
+      }
+      throw new Error("ROLLBACK_T16_SEED_TEST");
+    });
+  } catch (err) {
+    if (!(err instanceof Error && err.message === "ROLLBACK_T16_SEED_TEST")) {
+      throw err;
+    }
+  }
+  assert(
+    prodSeedBlocked,
+    "T16: ensureDefaultAuthUsers en produccion debe exigir AUTH_ADMIN_PASSWORD >= 12 caracteres si auth_users esta vacia"
+  );
+
+  // Verify corrupted scrypt hash returns false and rate limiter blocks after 5 fails
+  assert(
+    (await verifyPassword("x", "scrypt$abc$")) === false &&
+      (await verifyPassword("x", "scrypt$abc$00")) === false,
+    "T16: verifyPassword debe rechazar hashes scrypt truncados o invalidos"
+  );
+
+  const rlKeys = ["ip:198.51.100.10", "user:papa"];
+  for (let i = 0; i < 5; i += 1) {
+    await AuthService.recordLoginAttempt(rlKeys, false);
+  }
+  const rlBlocked = await AuthService.checkLoginRateLimit(rlKeys);
+  assert(
+    rlBlocked.blocked && rlBlocked.retryAfterSeconds > 0,
+    "T16: tras 5 intentos fallidos en 15 min debe activar bloqueo con retryAfterSeconds > 0"
+  );
+  await AuthService.recordLoginAttempt(rlKeys, true);
+  const rlAfterReset = await AuthService.checkLoginRateLimit(rlKeys);
+  assert(
+    !rlAfterReset.blocked,
+    "T16: login exitoso debe limpiar intentos fallidos previos"
+  );
+
+  // formatApiError oculta errores internos de Neon/PG pero preserva DomainError
+  const hiddenErr = formatApiError(
+    new Error('relation "auth_users" does not exist'),
+    "Error generico seguro."
+  );
+  const domainErrRes = formatApiError(
+    new DomainError("Mensaje clinico seguro.", 404),
+    "Error generico seguro."
+  );
+  assert(
+    hiddenErr.status === 500 &&
+      hiddenErr.message === "Error generico seguro." &&
+      domainErrRes.status === 404 &&
+      domainErrRes.message === "Mensaje clinico seguro.",
+    "T16: formatApiError debe ocultar errores internos y respetar DomainError"
+  );
+  console.log(
+    "  OK: Revocacion de sesion, aislamiento de secretos, rate limit y DomainError verificados."
+  );
+
+  // T13: Webhook fail-closed, timingSafeEqual y bloqueo de chats grupales (AUD-02, AUD-14)
+  console.log(
+    "\n[T13] Verificando webhook fail-closed, secret de distinta longitud y bloqueo de grupos..."
+  );
+  const prevWhSecretT13 = process.env.TELEGRAM_WEBHOOK_SECRET;
+  try {
+    delete process.env.TELEGRAM_WEBHOOK_SECRET;
+    const noSecretRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92001,
+        message: {
+          message_id: 1,
+          from: { id: 100100002 },
+          chat: { id: 100100002, type: "private" },
+          text: "/estado",
+        },
+      },
+      null
+    );
+    assert(
+      noSecretRes.ok === false &&
+        noSecretRes.unauthorized === true &&
+        noSecretRes.configMissing === true,
+      "T13: webhook sin TELEGRAM_WEBHOOK_SECRET debe fallar cerrado (configMissing)"
+    );
+
+    process.env.TELEGRAM_WEBHOOK_SECRET = "secreto-webhook-muy-largo-123456";
+    const badLenRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92002,
+        message: {
+          message_id: 2,
+          from: { id: 100100002 },
+          chat: { id: 100100002, type: "private" },
+          text: "/estado",
+        },
+      },
+      "x"
+    );
+    assert(
+      badLenRes.ok === false &&
+        badLenRes.unauthorized === true &&
+        !badLenRes.configMissing,
+      "T13: secret de distinta longitud debe rechazarse limpiamente"
+    );
+
+    const groupMsgRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92003,
+        message: {
+          message_id: 3,
+          from: { id: 100100002 },
+          chat: { id: -100999888, type: "group" },
+          text: "/reporte",
+        },
+      },
+      "secreto-webhook-muy-largo-123456"
+    );
+    assert(
+      groupMsgRes.action === "unauthorized_chat" &&
+        !(groupMsgRes.statusHtml ?? "").includes("REPORTE SEMANAL"),
+      "T13: mensajes en chats grupales deben rechazarse sin exponer PHI"
+    );
+
+    const groupCbRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92004,
+        callback_query: {
+          id: "sim_t13_grp",
+          from: { id: 100100002 },
+          message: {
+            message_id: 4,
+            chat: { id: -100999888, type: "supergroup" },
+          },
+          data: "ack_report:2026-W49",
+        },
+      },
+      "secreto-webhook-muy-largo-123456"
+    );
+    assert(
+      groupCbRes.action === "unauthorized_chat",
+      "T13: callback_query desde supergroup debe bloquearse"
+    );
+  } finally {
+    if (prevWhSecretT13 === undefined) delete process.env.TELEGRAM_WEBHOOK_SECRET;
+    else process.env.TELEGRAM_WEBHOOK_SECRET = prevWhSecretT13;
+  }
+  console.log(
+    "  OK: Webhook fail-closed, rechazo constante de longitudes y bloqueo de grupos verificados."
+  );
+
+  // T15: Integridad ante concurrencia, eventos atomicos y notas sin reversion (AUD-04)
+  console.log(
+    "\n[T15] Verificando concurrencia en generacion diaria, evento recurrente, notas y restock..."
+  );
+  await query(`DELETE FROM intake_logs WHERE scheduled_date_local = '2026-12-03'`);
+  await Promise.all([
+    DoseClusteringService.generateDailyIntakeLogsAndAlerts("2026-12-03"),
+    DoseClusteringService.generateDailyIntakeLogsAndAlerts("2026-12-03"),
+  ]);
+  const dedupCheck = await query<{ total: number; uniq: number }>(
+    `SELECT
+       COUNT(*)::int AS total,
+       COUNT(DISTINCT (medication_id::text || ':' || schedule_id::text))::int AS uniq
+     FROM intake_logs
+     WHERE scheduled_date_local = '2026-12-03'
+       AND schedule_id IS NOT NULL`
+  );
+  assert(
+    dedupCheck.rows[0].total > 0 &&
+      dedupCheck.rows[0].total === dedupCheck.rows[0].uniq,
+    "T15: generacion diaria concurrente no debe crear intake_logs duplicados"
+  );
+
+  const t15Med = await DoseClusteringService.createOrUpdateMedication(
+    {
+      name: "Inyeccion Concurrencia T15",
+      presentation: "Ampolleta",
+      units_per_package: 1,
+      package_price: 500,
+      dose_amount: 1,
+      current_stock: 5,
+      frequency_type: "INTERVAL_WEEKS",
+      frequency_value: 3,
+      tolerance_window_mins: 60,
+      intake_rule: "NONE",
+      event_linked_only: true,
+    },
+    { role: "ADMIN", actor: "T15 Verifier" }
+  );
+  const t15Evt = await ClinicalEventsService.createClinicalEvent(
+    {
+      title: "Aplicacion T15 Recurrente",
+      category: "INJECTION",
+      event_datetime: "2026-12-10T16:00:00.000Z",
+      is_recurring: true,
+      recurrence_interval_days: 21,
+      medication_id: t15Med.id,
+      estimated_cost: 500,
+    },
+    "T15 Verifier"
+  );
+  const completeRace = await Promise.allSettled([
+    ClinicalEventsService.completeClinicalEvent(t15Evt.id, "T15 A", {
+      log_expense: true,
+    }),
+    ClinicalEventsService.completeClinicalEvent(t15Evt.id, "T15 B", {
+      log_expense: true,
+    }),
+  ]);
+  const fulfilledCount = completeRace.filter(
+    (r) => r.status === "fulfilled"
+  ).length;
+  const rejectedCount = completeRace.filter(
+    (r) => r.status === "rejected"
+  ).length;
+  assert(
+    fulfilledCount === 1 && rejectedCount === 1,
+    `T15: dos completeClinicalEvent concurrentes deben resultar en 1 exito y 1 rechazo (fulfilled=${fulfilledCount}, rejected=${rejectedCount})`
+  );
+  const t15MedAfter = await query<{ current_stock: number }>(
+    `SELECT current_stock::float8 AS current_stock FROM medications WHERE id = $1::uuid`,
+    [t15Med.id]
+  );
+  const t15ExpAfter = await query<{ c: number }>(
+    `SELECT COUNT(*)::int AS c FROM medical_expenses WHERE clinical_event_id = $1::uuid`,
+    [t15Evt.id]
+  );
+  const t15ChildAfter = await query<{ id: string }>(
+    `SELECT id FROM clinical_events WHERE parent_event_id = $1::uuid`,
+    [t15Evt.id]
+  );
+  assert(
+    t15MedAfter.rows[0]?.current_stock === 4 &&
+      t15ExpAfter.rows[0]?.c === 1 &&
+      t15ChildAfter.rows.length === 1,
+    "T15: completeClinicalEvent concurrente solo debe descontar 1 vez, crear 1 gasto y 1 evento hijo"
+  );
+  if (t15ChildAfter.rows[0]?.id) {
+    await ClinicalEventsService.deleteClinicalEvent(t15ChildAfter.rows[0].id);
+  }
+  await ClinicalEventsService.deleteClinicalEvent(t15Evt.id);
+  await DoseClusteringService.deleteMedicationPermanently(t15Med.id);
+
+  // Guardar observacion no revierte toma ya TAKEN
+  const sampleLogRes = await query<{ id: string }>(
+    `SELECT id FROM intake_logs WHERE scheduled_date_local = '2026-12-03' LIMIT 1`
+  );
+  const sampleLogId = sampleLogRes.rows[0].id;
+  await DoseClusteringService.confirmSingleIntakeLog(
+    sampleLogId,
+    "TAKEN",
+    "Paciente Telegram"
+  );
+  await DoseClusteringService.updateIntakeObservation(
+    sampleLogId,
+    "Nota guardada sin revertir"
+  );
+  const obsCheckRes = await query<{
+    status: string;
+    taken_at: string | null;
+    observations: string | null;
+  }>(
+    `SELECT status, taken_at::text AS taken_at, observations FROM intake_logs WHERE id = $1::uuid`,
+    [sampleLogId]
+  );
+  assert(
+    obsCheckRes.rows[0]?.status === "TAKEN" &&
+      obsCheckRes.rows[0]?.taken_at !== null &&
+      obsCheckRes.rows[0]?.observations === "Nota guardada sin revertir",
+    "T15: updateIntakeObservation no debe revertir una toma TAKEN a PENDING"
+  );
+
+  // Doble tap restock_add en Telegram con mismo message_id suma solo 1 envase
+  const stockBeforeRestockRes = await query<{ current_stock: number }>(
+    `SELECT current_stock::float8 AS current_stock FROM medications WHERE id = $1::uuid`,
+    [valproato.id]
+  );
+  const stockPre = stockBeforeRestockRes.rows[0].current_stock;
+  await Promise.all([
+    TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92010,
+        callback_query: {
+          id: "sim_t15_rs1",
+          from: { id: 100100001 },
+          message: { message_id: 77777, chat: { id: 100100001, type: "private" } },
+          data: `restock_add:${valproato.id}:30`,
+        },
+      },
+      null,
+      { skipSecretCheck: true }
+    ),
+    TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92011,
+        callback_query: {
+          id: "sim_t15_rs2",
+          from: { id: 100100001 },
+          message: { message_id: 77777, chat: { id: 100100001, type: "private" } },
+          data: `restock_add:${valproato.id}:30`,
+        },
+      },
+      null,
+      { skipSecretCheck: true }
+    ),
+  ]);
+  const stockAfterRestockRes = await query<{ current_stock: number }>(
+    `SELECT current_stock::float8 AS current_stock FROM medications WHERE id = $1::uuid`,
+    [valproato.id]
+  );
+  assert(
+    stockAfterRestockRes.rows[0].current_stock === stockPre + 30,
+    `T15: doble tap de restock_add en Telegram debe sumar +30 una sola vez (esperado ${stockPre + 30}, obtuvo ${stockAfterRestockRes.rows[0].current_stock})`
+  );
+  console.log(
+    "  OK: Concurrencia diaria, evento recurrente atomico, notas sin reversion y deduplicacion restock verificados."
+  );
+
+  // T17: RBAC callbacks para PATIENT y escape HTML en mensajes Telegram (AUD-08, AUD-09)
+  console.log(
+    "\n[T17] Verificando RBAC de callbacks admin y escape HTML en notificaciones Telegram..."
+  );
+  const t17FollowUpId = "00000000-0000-0000-0000-000000000717";
+  const t17MissedNotifRes = await query<{ id: string }>(
+    `INSERT INTO notification_queue (
+       source_type, source_id, stage, trigger_at, status,
+       title, message, callback_action_payload, idempotency_key
+     ) VALUES (
+       'MISSED_INTAKE_ALERT', $1::uuid, 'EXACT_TIME', NOW(), 'QUEUED',
+       'Alerta T17', 'Mensaje', 'ack_missed:t17_block', 'T17_MISSED_KEY'
+     ) RETURNING id`,
+    [t17FollowUpId]
+  );
+  await query(
+    `INSERT INTO notification_queue (
+       source_type, source_id, stage, trigger_at, status,
+       title, message, callback_action_payload, idempotency_key
+     ) VALUES
+     ('WEEKLY_REPORT', $1::uuid, 'DAY_OF', NOW(), 'QUEUED', 'Reporte T17', 'Msg', 'ack_report:2026-W49', 'T17_REP_KEY'),
+     ('RESTOCK_ALERT', $2::uuid, 'LOW_STOCK_7D', NOW(), 'QUEUED', 'Restock T17', 'Msg', $3, 'T17_RST_KEY'),
+     ('FOLLOW_UP_DEADLINE', $1::uuid, 'DAY_OF', NOW(), 'QUEUED', 'Tema T17', 'Msg', 'ack_notif:t17_topic', 'T17_FUP_KEY')`,
+    [t17FollowUpId, valproato.id, `ack_restock:${valproato.id}`]
+  );
+
+  const patientForgedCallbacks = [
+    "ack_missed:t17_block",
+    "ack_report:2026-W49",
+    `ack_restock:${valproato.id}`,
+    `ack_change:${t17FollowUpId}`,
+    "ack_notif:t17_topic",
+    `snooze:${t17MissedNotifRes.rows[0].id}:15`,
+  ];
+  for (const cbData of patientForgedCallbacks) {
+    const cbRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92020,
+        callback_query: {
+          id: "sim_t17_forged",
+          from: { id: 100100001 },
+          message: { message_id: 88, chat: { id: 100100001, type: "private" } },
+          data: cbData,
+        },
+      },
+      null,
+      { skipSecretCheck: true }
+    );
+    assert(
+      cbRes.action === "unauthorized_action",
+      `T17: PATIENT no debe poder ejecutar callback ${cbData}`
+    );
+  }
+  const t17UntouchedRes = await query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count
+     FROM notification_queue
+     WHERE idempotency_key IN ('T17_MISSED_KEY', 'T17_REP_KEY', 'T17_RST_KEY', 'T17_FUP_KEY')
+       AND status = 'QUEUED'`
+  );
+  assert(
+    Number(t17UntouchedRes.rows[0]?.count ?? 0) === 4,
+    "T17: las 4 notificaciones admin deben permanecer QUEUED tras intentos forjados de PATIENT"
+  );
+  await query(
+    `DELETE FROM notification_queue
+     WHERE idempotency_key IN ('T17_MISSED_KEY', 'T17_REP_KEY', 'T17_RST_KEY', 'T17_FUP_KEY')`
+  );
+
+  // Escape HTML en eventos y cambios del paciente
+  const htmlMed = await DoseClusteringService.createOrUpdateMedication(
+    {
+      name: "Med <Prueba> & Control",
+      presentation: "Tableta <5mg>",
+      dose_amount: 1,
+      current_stock: 10,
+      frequency_type: "DAILY_SLOTS",
+      frequency_value: 1,
+      tolerance_window_mins: 30,
+      intake_rule: "NONE",
+      ideal_times: ["08:00:00"],
+    },
+    { role: "PATIENT", actor: "Paciente <Prueba> & Familia" }
+  );
+  const htmlEvt = await ClinicalEventsService.createClinicalEvent(
+    {
+      title: "Estudio <Urgente> & Control",
+      category: "LAB_TEST",
+      event_datetime: "2026-12-28T16:00:00.000Z",
+      is_recurring: false,
+      preparation_instructions: "Ayuno > 8h & control < 120",
+    },
+    "T17 Verifier"
+  );
+  const evtNotifMsgRes = await query<{ message: string }>(
+    `SELECT message
+     FROM notification_queue
+     WHERE source_type = 'CLINICAL_EVENT'
+       AND source_id = $1::uuid
+     LIMIT 1`,
+    [htmlEvt.id]
+  );
+  assert(
+    evtNotifMsgRes.rows[0]?.message.includes(
+      "Ayuno &gt; 8h &amp; control &lt; 120"
+    ),
+    "T17: fn_schedule_cascading_alerts debe escapar HTML en detalles del evento"
+  );
+  const chgNotifMsgRes = await query<{ message: string }>(
+    `SELECT message
+     FROM notification_queue
+     WHERE source_type = 'PATIENT_CHANGE_ALERT'
+       AND source_id = $1::uuid
+     LIMIT 1`,
+    [htmlMed.id]
+  );
+  assert(
+    chgNotifMsgRes.rows[0]?.message.includes("Med &lt;Prueba&gt; &amp; Control") &&
+      chgNotifMsgRes.rows[0]?.message.includes("Paciente &lt;Prueba&gt; &amp; Familia"),
+    "T17: PATIENT_CHANGE_ALERT debe escapar HTML en nombre de medicamento y actor"
+  );
+  await ClinicalEventsService.deleteClinicalEvent(htmlEvt.id);
+  await DoseClusteringService.deleteMedicationPermanently(htmlMed.id);
+  console.log(
+    "  OK: Bloqueo de callbacks admin a PATIENT y escape HTML global verificados."
+  );
+
+  // T18-TZ: Consistencia estricta de zona horaria America/Mexico_City (AUD-13)
+  console.log(
+    "\n[T18-TZ] Verificando formato CDMX en UI, Telegram y calculos financieros..."
+  );
+  assert(
+    formatDateOnlyEs("2026-12-15") === "15/12/2026",
+    `T18-TZ: formatDateOnlyEs("2026-12-15") debe devolver "15/12/2026", obtuvo ${formatDateOnlyEs("2026-12-15")}`
+  );
+  assert(
+    getDaysUntil(new Date().toISOString()) === 0,
+    "T18-TZ: getDaysUntil para hoy debe devolver 0"
+  );
+  const lateNightCdmxSnap = FinancialPlannerService.buildFinancialSnapshot(
+    [],
+    [],
+    null,
+    [],
+    new Date("2026-12-16T05:30:00Z") // 2026-12-15 23:30:00 America/Mexico_City
+  );
+  assert(
+    lateNightCdmxSnap.buckets[0]?.pay_date === "2026-12-15",
+    `T18-TZ: a las 23:30 CDMX del 2026-12-15 la quincena actual debe seguir siendo 2026-12-15 (obtuvo ${lateNightCdmxSnap.buckets[0]?.pay_date})`
+  );
+
+  const tzEvt = await ClinicalEventsService.createClinicalEvent(
+    {
+      title: "Cita Horario CDMX T18",
+      category: "APPOINTMENT",
+      event_datetime: "2026-12-20T16:00:00.000Z", // 10:00 CDMX
+      is_recurring: false,
+    },
+    "T18 Verifier"
+  );
+  const citasRes = await TelegramNotificationService.handleWebhookUpdate(
+    {
+      update_id: 92030,
+      message: {
+        message_id: 90,
+        from: { id: 100100001 },
+        chat: { id: 100100001, type: "private" },
+        text: "/citas",
+      },
+    },
+    null,
+    { skipSecretCheck: true }
+  );
+  const estadoHtml = await TelegramNotificationService.generateEstadoHtml();
+  assert(
+    (citasRes.statusHtml ?? "").includes("2026-12-20 10:00") &&
+      !(citasRes.statusHtml ?? "").includes("2026-12-20 16:00") &&
+      estadoHtml.includes("2026-12-20 10:00"),
+    "T18-TZ: /citas y /estado deben mostrar 2026-12-20 10:00 (CDMX) y no 16:00 (UTC)"
+  );
+  await ClinicalEventsService.deleteClinicalEvent(tzEvt.id);
+  console.log(
+    "  OK: Zona horaria America/Mexico_City unificada en UI, Telegram y motor financiero."
+  );
+
+  // T18: RBAC Sigiloso PATIENT (AUD-10), Permisos Granulares (AUD-16) y SAVEPOINT Auditoria (AUD-21)
+  console.log(
+    "\n[T18] Verificando sigilo PATIENT, orden auth-primero, permisos granulares y SAVEPOINT auditoria..."
+  );
+
+  // 18a. AUD-10: Snapshot PATIENT libre de cascade_alerts, db_mode interno y etiquetas Admin
+  const todayIsoT18 = getClinicalDateParts("America/Mexico_City").dateStr;
+  const t18Topic = await FollowUpTopicsService.createFollowUpTopic(
+    {
+      title: "Tema Sigilo T18",
+      priority: 2,
+      deadline_at: new Date(Date.now() + 3 * 86400000).toISOString(),
+    },
+    "T18 Admin (Admin Web)"
+  );
+  await FollowUpTopicsService.addTopicAnnotation(
+    {
+      topic_id: t18Topic.id,
+      author: "Eduardo (Admin Telegram)",
+      note_type: "UPDATE",
+      content: "Nota interna admin T18",
+    },
+    "Eduardo (Admin Telegram)"
+  );
+  const t18Evt = await ClinicalEventsService.createClinicalEvent(
+    {
+      title: "Evento Sigilo T18",
+      category: "APPOINTMENT",
+      event_datetime: new Date(Date.now() + 5 * 86400000).toISOString(),
+      is_recurring: false,
+    },
+    "Eduardo (Admin Web)"
+  );
+
+  // Etiquetar temporalmente un intake_log con Admin Telegram si existe alguno hoy
+  const firstLogT18 = await query<{ id: string; recorded_by: string | null }>(
+    `SELECT id, recorded_by FROM intake_logs ORDER BY created_at DESC LIMIT 1`
+  );
+  const prevLogId = firstLogT18.rows[0]?.id ?? null;
+  const prevRecordedBy = firstLogT18.rows[0]?.recorded_by ?? null;
+  if (prevLogId) {
+    await query(`UPDATE intake_logs SET recorded_by = $2 WHERE id = $1::uuid`, [
+      prevLogId,
+      "Supervisor (Admin Telegram)",
+    ]);
+  }
+
+  const adminSnapT18 = await getCommandCenterSnapshot(todayIsoT18, "ADMIN");
+  const patientSnapT18 = await getCommandCenterSnapshot(todayIsoT18, "PATIENT");
+
+  assert(
+    adminSnapT18.open_topics.some((t) => t.id === t18Topic.id && t.cascade_alerts.length > 0) &&
+      adminSnapT18.upcoming_events.some((e) => e.id === t18Evt.id && e.cascade_alerts.length > 0),
+    "T18: ADMIN debe ver cascade_alerts en temas y eventos"
+  );
+  assert(
+    patientSnapT18.upcoming_events.every((e) => e.cascade_alerts.length === 0) &&
+      patientSnapT18.completed_events.every((e) => e.cascade_alerts.length === 0) &&
+      patientSnapT18.open_topics.every((t) => t.cascade_alerts.length === 0) &&
+      patientSnapT18.completed_topics.every((t) => t.cascade_alerts.length === 0),
+    "T18: PATIENT debe recibir cascade_alerts vacio en todos los eventos y temas"
+  );
+
+  const patientPayloadJson = JSON.stringify(patientSnapT18);
+  assert(
+    patientSnapT18.db_mode === "MANAGED" &&
+      !patientPayloadJson.includes("NEON_POOL") &&
+      !patientPayloadJson.includes("LOCAL_POSTGRES") &&
+      !patientPayloadJson.includes("Admin Telegram") &&
+      !patientPayloadJson.includes("Admin Web"),
+    "T18: Snapshot PATIENT no debe exponer NEON_POOL, LOCAL_POSTGRES, Admin Telegram ni Admin Web"
+  );
+
+  if (prevLogId) {
+    await query(`UPDATE intake_logs SET recorded_by = $2 WHERE id = $1::uuid`, [
+      prevLogId,
+      prevRecordedBy,
+    ]);
+  }
+  await FollowUpTopicsService.deleteFollowUpTopic(t18Topic.id);
+  await ClinicalEventsService.deleteClinicalEvent(t18Evt.id);
+
+  // 18b. AUD-16: Auth antes de parseo JSON en rutas API
+  const unauthMedRes = await medicationsPost(
+    new Request("http://localhost/api/medications", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{json-malformado",
+    })
+  );
+  const unauthTopicRes = await topicsPost(
+    new Request("http://localhost/api/topics", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{json-malformado",
+    })
+  );
+  assert(
+    unauthMedRes.status === 401 && unauthTopicRes.status === 401,
+    `T18: Sin sesion debe responder 401 antes de parsear JSON (med=${unauthMedRes.status}, topic=${unauthTopicRes.status})`
+  );
+
+  // 18c. AUD-16: Limite maximo en optionalNullableString
+  const boundedStrSchema = optionalNullableString();
+  assert(
+    !boundedStrSchema.safeParse("x".repeat(4500)).success,
+    "T18: optionalNullableString debe rechazar cadenas > 4000 caracteres"
+  );
+
+  // 18d. AUD-16: Permisos granulares PATIENT en clusters, proveedores, gastos y medicamentos archivados
+  const t18ClusterRes = await query<{
+    id: string;
+    label: string;
+    anchor_time: string;
+    intake_rule: "NONE" | "FASTING" | "WITH_FOOD" | "SEPARATE_FROM_OTHERS";
+  }>(
+    `SELECT id, label, anchor_time::text AS anchor_time, intake_rule
+     FROM intake_clusters WHERE is_active = TRUE LIMIT 1`
+  );
+  let clusterBlocked = false;
+  try {
+    await DoseClusteringService.updateCluster(
+      t18ClusterRes.rows[0].id,
+      {
+        label: t18ClusterRes.rows[0].label,
+        anchor_time: t18ClusterRes.rows[0].anchor_time,
+        intake_rule: t18ClusterRes.rows[0].intake_rule,
+        is_active: false,
+      },
+      { role: "PATIENT", actor: "Paciente Web" }
+    );
+  } catch (err) {
+    clusterBlocked = err instanceof DomainError && err.status === 403;
+  }
+  assert(clusterBlocked, "T18: PATIENT no debe poder desactivar un cluster horario");
+
+  const t18Provider = await PatientDossierService.createCareProvider({
+    name: "Centro T18",
+    specialty: "Cardiologia",
+    is_active: true,
+  });
+  let providerDeactivateBlocked = false;
+  try {
+    await PatientDossierService.updateCareProvider(
+      t18Provider.id,
+      { name: "Centro T18", specialty: "Cardiologia", is_active: false },
+      "Paciente Web",
+      { role: "PATIENT" }
+    );
+  } catch (err) {
+    providerDeactivateBlocked = err instanceof DomainError && err.status === 403;
+  }
+  assert(
+    providerDeactivateBlocked,
+    "T18: PATIENT no debe poder desactivar un proveedor clinico"
+  );
+  await PatientDossierService.deleteCareProvider(t18Provider.id);
+
+  const t18Exp = await FinancialPlannerService.createExpense({
+    title: "Gasto T18",
+    category: "OTHER",
+    status: "PLANNED",
+    amount: 100,
+    expense_date: todayIsoT18,
+  });
+  let expenseCancelBlocked = false;
+  try {
+    await FinancialPlannerService.updateExpense(
+      t18Exp.id,
+      {
+        title: "Gasto T18",
+        category: "OTHER",
+        status: "CANCELLED",
+        amount: 100,
+        expense_date: todayIsoT18,
+      },
+      "Paciente Web",
+      { role: "PATIENT" }
+    );
+  } catch (err) {
+    expenseCancelBlocked = err instanceof DomainError && err.status === 403;
+  }
+  assert(expenseCancelBlocked, "T18: PATIENT no debe poder cancelar un gasto");
+  await FinancialPlannerService.deleteExpense(t18Exp.id);
+
+  const t18ArchivedMed = await DoseClusteringService.createOrUpdateMedication(
+    {
+      name: "Med Archivado T18",
+      presentation: "Tabletas",
+      dose_amount: 1,
+      current_stock: 5,
+      frequency_type: "DAILY_SLOTS",
+      frequency_value: 1,
+      tolerance_window_mins: 30,
+      intake_rule: "NONE",
+      ideal_times: ["12:00:00"],
+    },
+    "Admin T18"
+  );
+  await DoseClusteringService.archiveMedication(
+    t18ArchivedMed.id,
+    "Archivo prueba T18",
+    "Admin T18"
+  );
+  let archivedMedEditBlocked = false;
+  try {
+    await DoseClusteringService.createOrUpdateMedication(
+      {
+        id: t18ArchivedMed.id,
+        name: "Med Archivado Modificado",
+        presentation: "Tabletas",
+        dose_amount: 1,
+        current_stock: 50,
+        frequency_type: "DAILY_SLOTS",
+        frequency_value: 1,
+        tolerance_window_mins: 30,
+        intake_rule: "NONE",
+        ideal_times: ["12:00:00"],
+      },
+      { role: "PATIENT", actor: "Paciente Web" }
+    );
+  } catch (err) {
+    archivedMedEditBlocked = err instanceof DomainError && err.status === 403;
+  }
+  assert(
+    archivedMedEditBlocked,
+    "T18: PATIENT no debe poder modificar un medicamento archivado"
+  );
+  await DoseClusteringService.deleteMedicationPermanently(t18ArchivedMed.id);
+
+  // 18d-bis. AUD-16: author de anotaciones se deriva siempre en servidor
+  const t18TopicAuthor = await FollowUpTopicsService.createFollowUpTopic(
+    {
+      title: "Tema Autor T18",
+      priority: 2,
+      deadline_at: new Date(Date.now() + 2 * 86400000).toISOString(),
+    },
+    "Paciente Prueba (Paciente Web)"
+  );
+  const t18Ann = await FollowUpTopicsService.addTopicAnnotation(
+    {
+      topic_id: t18TopicAuthor.id,
+      author: "Autor Falsificado Cliente",
+      note_type: "UPDATE",
+      content: "Contenido T18",
+    },
+    "Paciente Prueba (Paciente Web)"
+  );
+  const t18AnnUpdated = await FollowUpTopicsService.updateTopicAnnotation(
+    t18Ann.id,
+    {
+      author: "Otro Autor Falsificado",
+      note_type: "UPDATE",
+      content: "Contenido actualizado T18",
+    },
+    "Paciente Prueba (Paciente Web)"
+  );
+  assert(
+    t18Ann.author === "Paciente Prueba (Paciente Web)" &&
+      t18AnnUpdated.author === "Paciente Prueba (Paciente Web)",
+    "T18: author en anotaciones debe derivarse en servidor ignorando el valor enviado por el cliente"
+  );
+  await FollowUpTopicsService.deleteFollowUpTopic(t18TopicAuthor.id);
+
+  // 18e. AUD-21: SAVEPOINT en GovernanceAuditService.log evita estado 25P02
+  const txSurvivesAuditFail = await withTransaction(async (tx) => {
+    const failedAudit = await GovernanceAuditService.log(
+      {
+        entity_type: "X".repeat(120), // excede VARCHAR(50) intencionalmente
+        entity_id: "t18",
+        entity_label: "T18 Audit Error",
+        action: "CREATE",
+        summary: "Prueba savepoint",
+      },
+      tx
+    );
+    const probe = await tx.query<{ ok: number }>(`SELECT 1 AS ok`);
+    return failedAudit === null && probe.rows[0]?.ok === 1;
+  });
+  assert(
+    txSurvivesAuditFail,
+    "T18: Fallo en GovernanceAuditService.log dentro de tx no debe abortar la transaccion principal"
+  );
+
+  console.log(
+    "  OK: Sigilo PATIENT, auth-primero, permisos granulares y SAVEPOINT de auditoria verificados."
+  );
+
+  // T19: Optimizacion de Compute en Neon (snooze seguro, fast-path cron, dispatchDueQueueOnly y derivacion TS)
+  console.log(
+    "\n[T19] Verificando proteccion de snooze, fast-path cron, dispatchDueQueueOnly y paridad de snapshot..."
+  );
+
+  // T19a: Alerta MEDICATION_INTAKE pospuesta (+15 min) conserva trigger_at futuro tras regeneracion y cron
+  const todayT19 = getClinicalDateParts("America/Mexico_City").dateStr;
+  await query(`DELETE FROM notification_queue`);
+  await query(`DELETE FROM intake_logs`);
+  await DoseClusteringService.generateDailyIntakeLogsAndAlerts(todayT19);
+
+  const t19NotifRes = await query<{ id: string; idempotency_key: string }>(
+    `SELECT id, idempotency_key
+     FROM notification_queue
+     WHERE source_type = 'MEDICATION_INTAKE'
+     ORDER BY trigger_at ASC
+     LIMIT 1`
+  );
+  assert(
+    t19NotifRes.rows.length > 0,
+    "T19a: Debe existir al menos una notificacion MEDICATION_INTAKE para hoy"
+  );
+  const t19NotifId = t19NotifRes.rows[0].id;
+  // Marcar como enviada previamente para replicar el ciclo real antes del boton snooze
+  await query(
+    `UPDATE notification_queue
+     SET status = 'SENT', sent_at = NOW() - INTERVAL '2 minutes'
+     WHERE id = $1::uuid`,
+    [t19NotifId]
+  );
+  const snoozeRes = await TelegramNotificationService.handleWebhookUpdate(
+    {
+      update_id: 92919,
+      callback_query: {
+        id: "sim_t19_snooze",
+        from: { id: 100100001 },
+        message: { message_id: 191, chat: { id: 100100001, type: "private" } },
+        data: `snooze:${t19NotifId}:15`,
+      },
+    },
+    null,
+    { skipSecretCheck: true }
+  );
+  assert(
+    snoozeRes.action === "snooze",
+    `T19a: Callback snooze debe completarse (obtuvo ${snoozeRes.action})`
+  );
+  const afterSnoozeRes = await query<{ trigger_ms: string }>(
+    `SELECT (EXTRACT(EPOCH FROM trigger_at) * 1000)::bigint::text AS trigger_ms
+     FROM notification_queue
+     WHERE id = $1::uuid`,
+    [t19NotifId]
+  );
+  const snoozedTriggerMs = Number(afterSnoozeRes.rows[0]?.trigger_ms ?? 0);
+  assert(
+    snoozedTriggerMs > Date.now() + 10 * 60 * 1000,
+    "T19a: trigger_at tras snooze +15 min debe ser futuro (+10 min minimo)"
+  );
+
+  // Volver a correr generacion diaria y cron completo
+  await DoseClusteringService.generateDailyIntakeLogsAndAlerts(todayT19);
+  await TelegramNotificationService.dispatchQueuedNotifications();
+
+  const afterCronRes = await query<{
+    status: string;
+    trigger_ms: string;
+    sent_at: string | null;
+  }>(
+    `SELECT
+       status,
+       (EXTRACT(EPOCH FROM trigger_at) * 1000)::bigint::text AS trigger_ms,
+       sent_at::text AS sent_at
+     FROM notification_queue
+     WHERE id = $1::uuid`,
+    [t19NotifId]
+  );
+  assert(
+    afterCronRes.rows[0]?.status === "QUEUED" &&
+      afterCronRes.rows[0]?.sent_at !== null &&
+      Number(afterCronRes.rows[0]?.trigger_ms ?? 0) === snoozedTriggerMs,
+    "T19a: generateDailyIntakeLogsAndAlerts y dispatchQueuedNotifications no deben sobrescribir trigger_at de una toma pospuesta con snooze"
+  );
+
+  // T19b: Fast-path ocioso no duplica y tras borrar intake_logs regenera el dia
+  await query(
+    `UPDATE notification_queue
+     SET status = 'ACKNOWLEDGED', acknowledged_at = NOW()
+     WHERE trigger_at <= NOW() AND status = 'QUEUED'`
+  );
+  // Marcar tambien alertas atrasadas potenciales de hoy como ya creadas para evaluar modo 100% ocioso
+  const prevMonitoringT19 =
+    await TelegramNotificationService.getMonitoringSettings();
+  await TelegramNotificationService.updateMonitoringSettings(
+    {
+      timezone: prevMonitoringT19.timezone,
+      missed_block_grace_mins: prevMonitoringT19.missed_block_grace_mins,
+      missed_block_alerts_enabled: false,
+      weekly_report_enabled: false,
+      weekly_report_day: prevMonitoringT19.weekly_report_day,
+      weekly_report_hour: prevMonitoringT19.weekly_report_hour,
+      notify_admin_on_patient_change:
+        prevMonitoringT19.notify_admin_on_patient_change,
+    },
+    "T19 Verifier"
+  );
+  const notifCountBeforeIdle = await query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count FROM notification_queue`
+  );
+  const idleDispatch =
+    await TelegramNotificationService.dispatchQueuedNotifications();
+  const notifCountAfterIdle = await query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count FROM notification_queue`
+  );
+  assert(
+    idleDispatch.dispatched === 0 &&
+      idleDispatch.failed === 0 &&
+      Number(notifCountBeforeIdle.rows[0]?.count ?? 0) ===
+        Number(notifCountAfterIdle.rows[0]?.count ?? 0),
+    "T19b: dispatchQueuedNotifications ocioso debe retornar dispatched=0 sin crear duplicados"
+  );
+
+  // Restaurar config y probar regeneracion tras borrar intake_logs
+  await query(`DELETE FROM notification_queue`);
+  await query(`DELETE FROM intake_logs`);
+  await TelegramNotificationService.dispatchQueuedNotifications();
+  const regenLogsRes = await query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count
+     FROM intake_logs
+     WHERE scheduled_date_local = $1::date`,
+    [todayT19]
+  );
+  assert(
+    Number(regenLogsRes.rows[0]?.count ?? 0) > 0,
+    "T19b: Tras borrar intake_logs, dispatchQueuedNotifications debe regenerar el dia"
+  );
+  await TelegramNotificationService.updateMonitoringSettings(
+    {
+      timezone: prevMonitoringT19.timezone,
+      missed_block_grace_mins: prevMonitoringT19.missed_block_grace_mins,
+      missed_block_alerts_enabled:
+        prevMonitoringT19.missed_block_alerts_enabled,
+      weekly_report_enabled: prevMonitoringT19.weekly_report_enabled,
+      weekly_report_day: prevMonitoringT19.weekly_report_day,
+      weekly_report_hour: prevMonitoringT19.weekly_report_hour,
+      notify_admin_on_patient_change:
+        prevMonitoringT19.notify_admin_on_patient_change,
+    },
+    "T19 Verifier"
+  );
+
+  // T19c: dispatchDueQueueOnly despacha alertas inmediatas sin regenerar intake_logs
+  await query(`DELETE FROM notification_queue`);
+  await query(`DELETE FROM intake_logs`);
+  const t19SourceId = "00000000-0000-0000-0000-000000000719";
+  await query(
+    `INSERT INTO notification_queue (
+       source_type, source_id, stage, trigger_at, status,
+       title, message, callback_action_payload, idempotency_key
+     ) VALUES (
+       'PATIENT_CHANGE_ALERT', $1::uuid, 'EXACT_TIME', NOW() - INTERVAL '5 seconds', 'QUEUED',
+       'Cambio Paciente T19c', 'Mensaje T19c', 'ack_change:t19c', 'T19C_CHANGE_KEY'
+     )`,
+    [t19SourceId]
+  );
+  const dueOnlyRes = await TelegramNotificationService.dispatchDueQueueOnly();
+  const logsAfterDueOnly = await query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count FROM intake_logs`
+  );
+  const sentT19c = await query<{ status: string }>(
+    `SELECT status FROM notification_queue WHERE idempotency_key = 'T19C_CHANGE_KEY'`
+  );
+  assert(
+    dueOnlyRes.dispatched === 1 &&
+      sentT19c.rows[0]?.status === "SENT" &&
+      Number(logsAfterDueOnly.rows[0]?.count ?? 0) === 0,
+    `T19c: dispatchDueQueueOnly debe despachar alerta vencida sin regenerar intake_logs (dispatched=${dueOnlyRes.dispatched}, status=${sentT19c.rows[0]?.status}, logs=${logsAfterDueOnly.rows[0]?.count})`
+  );
+  await query(
+    `DELETE FROM notification_queue WHERE idempotency_key = 'T19C_CHANGE_KEY'`
+  );
+
+  // T19d: Paridad exacta de low_stock_medications e incomplete_medications derivados en TS
+  const t19Snap = await getCommandCenterSnapshot(todayT19, "ADMIN");
+  const expectedLowStock = t19Snap.medications
+    .filter(
+      (m) =>
+        m.days_of_supply_remaining !== null && m.days_of_supply_remaining <= 7
+    )
+    .sort(
+      (a, b) =>
+        (a.days_of_supply_remaining ?? 0) - (b.days_of_supply_remaining ?? 0) ||
+        a.name.localeCompare(b.name)
+    )
+    .map((m) => m.id);
+  const expectedIncomplete = t19Snap.medications
+    .filter(
+      (m) =>
+        m.current_stock === null ||
+        m.package_price === null ||
+        m.units_per_package === null
+    )
+    .map((m) => m.id);
+  assert(
+    JSON.stringify(t19Snap.low_stock_medications.map((m) => m.id)) ===
+      JSON.stringify(expectedLowStock) &&
+      JSON.stringify(t19Snap.incomplete_medications.map((m) => m.id)) ===
+        JSON.stringify(expectedIncomplete),
+    "T19d: low_stock_medications e incomplete_medications deben coincidir exactamente con el filtro TS sobre medications"
+  );
+  console.log(
+    "  OK: Proteccion snooze, fast-path cron, dispatchDueQueueOnly y paridad de snapshot verificados."
+  );
+
+  await closeDbForTests();
+  console.log(
+    "\n=== TODAS LAS PRUEBAS (T1 - T19) PASARON EXITOSAMENTE ==="
+  );
 }
 
 runVerification().catch((err) => {

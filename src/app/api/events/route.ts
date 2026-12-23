@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getActorLabel, requireAdmin, requireSession } from "@/lib/auth/session";
+import { AuthError, getActorLabel, requireSession } from "@/lib/auth/session";
 import { formatApiError } from "@/lib/api-error";
 import { ClinicalEventsService } from "@/lib/services/clinical-events.service";
 import { NO_STORE_HEADERS, safeRevalidateHome } from "@/lib/vercel-cache";
@@ -66,11 +66,16 @@ const eventActionSchema = z.discriminatedUnion("action", [
 
 export async function POST(req: Request) {
   try {
+    const session = await requireSession();
     const raw = await req.json();
     const body = eventActionSchema.parse(raw);
 
-    const session =
-      body.action === "delete" ? await requireAdmin() : await requireSession();
+    if (body.action === "delete" && session.role !== "ADMIN") {
+      throw new AuthError(
+        403,
+        "No cuentas con autorizacion para eliminar eventos clinicos."
+      );
+    }
     const actor = getActorLabel(session);
 
     if (body.action === "create") {

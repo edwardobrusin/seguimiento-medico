@@ -9,12 +9,25 @@ export const dynamic = "force-dynamic";
 export const revalidate = 0;
 export const preferredRegion = "iad1";
 
+const telegramRoleSchema = z.enum([
+  "PATIENT",
+  "ADMIN",
+  "PRIMARY_CAREGIVER",
+  "FAMILY_MEMBER",
+  "CAREGIVER",
+]);
+
+const telegramChatIdSchema = z
+  .string()
+  .trim()
+  .regex(/^-?\d{5,20}$/, "Chat ID debe ser numerico (5 a 20 digitos).");
+
 const recipientActionSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("upsert"),
     full_name: z.string().min(1).max(120),
-    role: z.string().min(1).max(60).default("ADMIN"),
-    telegram_chat_id: z.string().min(1).max(64),
+    role: telegramRoleSchema.default("ADMIN"),
+    telegram_chat_id: telegramChatIdSchema,
     receive_med_reminders: z.boolean().optional(),
     receive_restock_alerts: z.boolean().optional(),
     receive_event_reminders: z.boolean().optional(),
@@ -27,8 +40,8 @@ const recipientActionSchema = z.discriminatedUnion("action", [
     action: z.literal("update"),
     recipient_id: z.string().uuid(),
     full_name: z.string().min(1).max(120),
-    role: z.string().min(1).max(60),
-    telegram_chat_id: z.string().min(1).max(64),
+    role: telegramRoleSchema,
+    telegram_chat_id: telegramChatIdSchema,
     receive_med_reminders: z.boolean().optional(),
     receive_restock_alerts: z.boolean().optional(),
     receive_event_reminders: z.boolean().optional(),
@@ -166,7 +179,8 @@ export async function POST(req: Request) {
 
     if (body.action === "register_webhook") {
       const result = await TelegramNotificationService.registerVercelWebhook(
-        body.base_url
+        body.base_url,
+        actor
       );
       return NextResponse.json(result, { headers: NO_STORE_HEADERS });
     }

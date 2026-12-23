@@ -1,9 +1,10 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import { z } from "zod";
-import { getActorLabel, requireAdmin, requireSession } from "@/lib/auth/session";
+import { AuthError, getActorLabel, requireSession } from "@/lib/auth/session";
 import { formatApiError } from "@/lib/api-error";
 import { DoseClusteringService } from "@/lib/services/dose-clustering.service";
 import { MedicationVersionService } from "@/lib/services/medication-version.service";
+import { TelegramNotificationService } from "@/lib/services/telegram-notification.service";
 import { NO_STORE_HEADERS, safeRevalidateHome } from "@/lib/vercel-cache";
 import {
   optionalNullableDateStr,
@@ -51,7 +52,6 @@ const medicationActionSchema = z.discriminatedUnion("action", [
   }),
   z.object({
     action: z.literal("create"),
-    id: z.string().uuid().optional(),
     ...medPayloadFields,
   }),
   z.object({
@@ -127,12 +127,26 @@ const ADMIN_ONLY_MED_ACTIONS = new Set([
 
 export async function POST(req: Request) {
   try {
+    const session = await requireSession();
     const raw = await req.json();
     const parsed = medicationActionSchema.parse(raw);
 
-    const session = ADMIN_ONLY_MED_ACTIONS.has(parsed.action)
-      ? await requireAdmin()
-      : await requireSession();
+    if (ADMIN_ONLY_MED_ACTIONS.has(parsed.action) && session.role !== "ADMIN") {
+      throw new AuthError(
+        403,
+        "No cuentas con autorizacion para realizar esta operacion."
+      );
+    }
+    if (
+      parsed.action === "update_cluster" &&
+      parsed.is_active === false &&
+      session.role !== "ADMIN"
+    ) {
+      throw new AuthError(
+        403,
+        "Solo el administrador puede desactivar bloques horarios."
+      );
+    }
     const actor = getActorLabel(session);
     const ctx = { role: session.role, actor };
 
@@ -151,7 +165,7 @@ export async function POST(req: Request) {
     if (parsed.action === "create" || parsed.action === "update") {
       const medication = await DoseClusteringService.createOrUpdateMedication(
         {
-          id: parsed.id,
+          id: parsed.action === "update" ? parsed.id : undefined,
           name: parsed.name,
           active_ingredient: parsed.active_ingredient ?? null,
           presentation: parsed.presentation,
@@ -175,6 +189,13 @@ export async function POST(req: Request) {
         ctx
       );
       safeRevalidateHome();
+      after(async () => {
+        try {
+          await TelegramNotificationService.dispatchDueQueueOnly();
+        } catch {
+          // Entrega reactiva no bloqueante
+        }
+      });
       return NextResponse.json(
         { ok: true, medication },
         { headers: NO_STORE_HEADERS }
@@ -189,6 +210,13 @@ export async function POST(req: Request) {
         ctx
       );
       safeRevalidateHome();
+      after(async () => {
+        try {
+          await TelegramNotificationService.dispatchDueQueueOnly();
+        } catch {
+          // Entrega reactiva no bloqueante
+        }
+      });
       return NextResponse.json(
         { ok: true, medication },
         { headers: NO_STORE_HEADERS }
@@ -292,7 +320,7 @@ export async function POST(req: Request) {
           intake_rule: parsed.intake_rule,
           is_active: parsed.is_active,
         },
-        actor
+        ctx
       );
       safeRevalidateHome();
       return NextResponse.json(

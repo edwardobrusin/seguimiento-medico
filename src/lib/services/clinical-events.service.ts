@@ -1,4 +1,6 @@
+import { DomainError } from "@/lib/api-error";
 import { withTransaction } from "@/lib/db/client";
+import { getClinicalDateParts } from "@/lib/utils";
 import type {
   ClinicalEventItem,
   EventCategory,
@@ -93,6 +95,10 @@ export class ClinicalEventsService {
 
       const created = res.rows[0];
       const createdEventIso = toIsoStringSafe(created.event_datetime);
+      const createdDateCdmx = getClinicalDateParts(
+        "America/Mexico_City",
+        new Date(createdEventIso)
+      ).dateStr;
       await tx.query(
         `SELECT fn_schedule_cascading_alerts('CLINICAL_EVENT', $1::uuid, $2, $3, $4::timestamptz)`,
         [
@@ -110,7 +116,7 @@ export class ClinicalEventsService {
           entity_label: created.title,
           action: "CREATE",
           actor,
-          summary: `Evento clinico "${created.title}" programado para ${createdEventIso.slice(0, 10)}.`,
+          summary: `Evento clinico "${created.title}" programado para ${createdDateCdmx}.`,
         },
         tx
       );
@@ -137,7 +143,7 @@ export class ClinicalEventsService {
       );
       const prev = prevRes.rows[0];
       if (!prev) {
-        throw new Error("Evento clinico no encontrado.");
+        throw new DomainError("Evento clinico no encontrado.", 404);
       }
 
       const res = await tx.query<ClinicalEventItem>(
@@ -244,7 +250,7 @@ export class ClinicalEventsService {
 
       const updated = res.rows[0];
       if (!updated) {
-        throw new Error("Evento clinico no encontrado.");
+        throw new DomainError("Evento clinico no encontrado.", 404);
       }
       const updatedEventIso = toIsoStringSafe(updated.event_datetime);
 
@@ -266,6 +272,12 @@ export class ClinicalEventsService {
         ]
       );
 
+      const reschedParts = getClinicalDateParts(
+        "America/Mexico_City",
+        new Date(updatedEventIso)
+      );
+      const reschedLabel = `${reschedParts.dateStr} ${String(reschedParts.hour).padStart(2, "0")}:${String(reschedParts.minute).padStart(2, "0")}`;
+
       await GovernanceAuditService.log(
         {
           entity_type: "CLINICAL_EVENT",
@@ -273,7 +285,7 @@ export class ClinicalEventsService {
           entity_label: updated.title,
           action: "UPDATE",
           actor,
-          summary: `Evento "${updated.title}" reprogramado para ${updatedEventIso.slice(0, 16)}.`,
+          summary: `Evento "${updated.title}" reprogramado para ${reschedLabel}.`,
         },
         tx
       );
@@ -306,6 +318,7 @@ export class ClinicalEventsService {
              notes = COALESCE($3, notes),
              updated_at = NOW()
          WHERE id = $1::uuid
+           AND is_completed = FALSE
          RETURNING *,
            estimated_cost::float8 AS estimated_cost,
            actual_cost::float8 AS actual_cost`,
@@ -318,7 +331,17 @@ export class ClinicalEventsService {
 
       const current = evtRes.rows[0];
       if (!current) {
-        throw new Error("Evento clinico no encontrado.");
+        const existsRes = await tx.query<{ is_completed: boolean }>(
+          `SELECT is_completed FROM clinical_events WHERE id = $1::uuid LIMIT 1`,
+          [eventId]
+        );
+        if (existsRes.rows.length > 0 && existsRes.rows[0].is_completed) {
+          throw new DomainError(
+            "Este evento clinico ya fue marcado como realizado.",
+            409
+          );
+        }
+        throw new DomainError("Evento clinico no encontrado.", 404);
       }
 
       await tx.query(
@@ -344,10 +367,10 @@ export class ClinicalEventsService {
 
         await tx.query(
           `INSERT INTO intake_logs (
-             medication_id, scheduled_for, taken_at, status,
+             medication_id, scheduled_for, scheduled_date_local, taken_at, status,
              quantity_deducted, recorded_by, observations
            ) VALUES (
-             $1::uuid, $2::timestamptz, NOW(), 'TAKEN',
+             $1::uuid, $2::timestamptz, ($2::timestamptz AT TIME ZONE 'America/Mexico_City')::date, NOW(), 'TAKEN',
              $3, $4, $5
            )`,
           [
@@ -364,7 +387,7 @@ export class ClinicalEventsService {
       let expenseLogged = false;
       const effectiveCost = options?.actual_cost ?? current.actual_cost ?? current.estimated_cost;
       if (options?.log_expense && effectiveCost !== null && effectiveCost !== undefined && effectiveCost > 0) {
-        const todayIso = new Date().toISOString().slice(0, 10);
+        const todayIso = getClinicalDateParts("America/Mexico_City").dateStr;
         await tx.query(
           `INSERT INTO medical_expenses (
              title, category, status, amount, expense_date, quincena_label,
@@ -483,7 +506,7 @@ export class ClinicalEventsService {
       );
       const evt = res.rows[0];
       if (!evt) {
-        throw new Error("Evento clinico no encontrado.");
+        throw new DomainError("Evento clinico no encontrado.", 404);
       }
 
       if (new Date(evt.event_datetime).getTime() > Date.now()) {
@@ -541,7 +564,7 @@ export class ClinicalEventsService {
       );
       const deleted = res.rows[0];
       if (!deleted) {
-        throw new Error("Evento clinico no encontrado.");
+        throw new DomainError("Evento clinico no encontrado.", 404);
       }
 
       await GovernanceAuditService.log(

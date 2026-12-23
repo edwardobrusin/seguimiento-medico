@@ -53,8 +53,6 @@ const DEFAULT_PATIENT_PROFILE: PatientProfile = {
 interface SnapshotSqlPayload {
   today_clusters: TodayClusterBlock[];
   unclustered_today_intakes: ClusterIntakeItem[];
-  low_stock_medications: Medication[];
-  incomplete_medications: Medication[];
   medications: Medication[];
   archived_medications: Medication[];
   clusters: IntakeCluster[];
@@ -77,20 +75,6 @@ interface SnapshotSqlPayload {
 
 const COMMAND_CENTER_SNAPSHOT_SQL = `
 WITH
-today_cluster_notifs AS (
-  SELECT DISTINCT ON (nq.source_id)
-    nq.source_id,
-    nq.id,
-    nq.status,
-    nq.sent_at,
-    nq.acknowledged_at,
-    nq.acknowledged_by_chat_id,
-    nq.callback_action_payload
-  FROM notification_queue nq
-  WHERE nq.source_type = 'MEDICATION_INTAKE'
-    AND nq.idempotency_key = ('CLUSTER_' || nq.source_id::text || '_' || $1::text)
-  ORDER BY nq.source_id, nq.created_at DESC
-),
 today_cluster_items AS (
   SELECT
     il.cluster_id,
@@ -121,7 +105,7 @@ today_cluster_items AS (
   JOIN medications m ON m.id = il.medication_id
   LEFT JOIN medication_schedules ms ON ms.id = il.schedule_id
   WHERE il.cluster_id IS NOT NULL
-    AND (il.scheduled_for AT TIME ZONE 'America/Mexico_City')::date = ($1::text)::date
+    AND il.scheduled_date_local = ($1::text)::date
     AND (m.is_active = TRUE OR il.status != 'PENDING')
 ),
 today_clusters_agg AS (
@@ -155,7 +139,10 @@ today_clusters_agg AS (
     json_agg(tci.item_json ORDER BY tci.med_name ASC) AS items
   FROM intake_clusters ic
   JOIN today_cluster_items tci ON tci.cluster_id = ic.id
-  LEFT JOIN today_cluster_notifs tcn ON tcn.source_id = ic.id
+  LEFT JOIN notification_queue tcn
+    ON $2::boolean = TRUE
+   AND tcn.source_type = 'MEDICATION_INTAKE'
+   AND tcn.idempotency_key = ('CLUSTER_' || ic.id::text || '_' || $1::text)
   WHERE ic.is_active = TRUE
   GROUP BY
     ic.id, ic.label, ic.anchor_time, ic.intake_rule,
@@ -191,7 +178,7 @@ unclustered_today_cte AS (
   JOIN medications m ON m.id = il.medication_id
   LEFT JOIN medication_schedules ms ON ms.id = il.schedule_id
   WHERE il.cluster_id IS NULL
-    AND (il.scheduled_for AT TIME ZONE 'America/Mexico_City')::date = ($1::text)::date
+    AND il.scheduled_date_local = ($1::text)::date
     AND (m.is_active = TRUE OR il.status != 'PENDING')
 ),
 med_schedules_agg AS (
@@ -275,7 +262,8 @@ archived_medications_cte AS (
     COALESCE(msa.schedules, '[]'::json) AS schedules
   FROM medications m
   LEFT JOIN med_schedules_agg msa ON msa.medication_id = m.id
-  WHERE m.is_active = FALSE
+  WHERE $2::boolean = TRUE
+    AND m.is_active = FALSE
 ),
 active_clusters AS (
   SELECT
@@ -286,6 +274,25 @@ active_clusters AS (
     ic.is_active
   FROM intake_clusters ic
   WHERE ic.is_active = TRUE
+),
+selected_upcoming_events AS (
+  SELECT ce.*
+  FROM clinical_events ce
+  WHERE ce.is_completed = FALSE
+  ORDER BY ce.event_datetime ASC
+  LIMIT 50
+),
+selected_completed_events AS (
+  SELECT ce.*
+  FROM clinical_events ce
+  WHERE ce.is_completed = TRUE
+  ORDER BY ce.completed_at DESC NULLS LAST, ce.event_datetime DESC
+  LIMIT 20
+),
+selected_event_ids AS (
+  SELECT id FROM selected_upcoming_events
+  UNION ALL
+  SELECT id FROM selected_completed_events
 ),
 event_alerts_agg AS (
   SELECT
@@ -303,7 +310,9 @@ event_alerts_agg AS (
       ORDER BY nq.trigger_at ASC
     ) AS cascade_alerts
   FROM notification_queue nq
-  WHERE nq.source_type = 'CLINICAL_EVENT'
+  WHERE $2::boolean = TRUE
+    AND nq.source_type = 'CLINICAL_EVENT'
+    AND nq.source_id IN (SELECT id FROM selected_event_ids)
   GROUP BY nq.source_id
 ),
 upcoming_events_cte AS (
@@ -330,12 +339,9 @@ upcoming_events_cte AS (
     ce.created_at,
     ce.updated_at,
     COALESCE(eaa.cascade_alerts, '[]'::json) AS cascade_alerts
-  FROM clinical_events ce
+  FROM selected_upcoming_events ce
   LEFT JOIN medications m ON m.id = ce.medication_id
   LEFT JOIN event_alerts_agg eaa ON eaa.source_id = ce.id
-  WHERE ce.is_completed = FALSE
-  ORDER BY ce.event_datetime ASC
-  LIMIT 50
 ),
 completed_events_cte AS (
   SELECT
@@ -361,12 +367,27 @@ completed_events_cte AS (
     ce.created_at,
     ce.updated_at,
     COALESCE(eaa.cascade_alerts, '[]'::json) AS cascade_alerts
-  FROM clinical_events ce
+  FROM selected_completed_events ce
   LEFT JOIN medications m ON m.id = ce.medication_id
   LEFT JOIN event_alerts_agg eaa ON eaa.source_id = ce.id
-  WHERE ce.is_completed = TRUE
-  ORDER BY ce.completed_at DESC NULLS LAST, ce.event_datetime DESC
+),
+selected_open_topics AS (
+  SELECT ft.*
+  FROM follow_up_topics ft
+  WHERE ft.status != 'COMPLETED'
+  ORDER BY ft.priority ASC, ft.deadline_at ASC
+),
+selected_completed_topics AS (
+  SELECT ft.*
+  FROM follow_up_topics ft
+  WHERE ft.status = 'COMPLETED'
+  ORDER BY ft.resolved_at DESC NULLS LAST, ft.deadline_at DESC
   LIMIT 20
+),
+selected_topic_ids AS (
+  SELECT id FROM selected_open_topics
+  UNION ALL
+  SELECT id FROM selected_completed_topics
 ),
 topic_annotations_agg AS (
   SELECT
@@ -387,6 +408,7 @@ topic_annotations_agg AS (
       ORDER BY ta.created_at DESC
     ) AS annotations
   FROM topic_annotations ta
+  WHERE ta.topic_id IN (SELECT id FROM selected_topic_ids)
   GROUP BY ta.topic_id
 ),
 topic_alerts_agg AS (
@@ -405,7 +427,9 @@ topic_alerts_agg AS (
       ORDER BY nq.trigger_at ASC
     ) AS cascade_alerts
   FROM notification_queue nq
-  WHERE nq.source_type = 'FOLLOW_UP_DEADLINE'
+  WHERE $2::boolean = TRUE
+    AND nq.source_type = 'FOLLOW_UP_DEADLINE'
+    AND nq.source_id IN (SELECT id FROM selected_topic_ids)
   GROUP BY nq.source_id
 ),
 open_topics_cte AS (
@@ -423,11 +447,9 @@ open_topics_cte AS (
     ft.resolved_at,
     COALESCE(taa.annotations, '[]'::json) AS annotations,
     COALESCE(tla.cascade_alerts, '[]'::json) AS cascade_alerts
-  FROM follow_up_topics ft
+  FROM selected_open_topics ft
   LEFT JOIN topic_annotations_agg taa ON taa.topic_id = ft.id
   LEFT JOIN topic_alerts_agg tla ON tla.source_id = ft.id
-  WHERE ft.status != 'COMPLETED'
-  ORDER BY ft.priority ASC, ft.deadline_at ASC
 ),
 completed_topics_cte AS (
   SELECT
@@ -444,12 +466,9 @@ completed_topics_cte AS (
     ft.resolved_at,
     COALESCE(taa.annotations, '[]'::json) AS annotations,
     COALESCE(tla.cascade_alerts, '[]'::json) AS cascade_alerts
-  FROM follow_up_topics ft
+  FROM selected_completed_topics ft
   LEFT JOIN topic_annotations_agg taa ON taa.topic_id = ft.id
   LEFT JOIN topic_alerts_agg tla ON tla.source_id = ft.id
-  WHERE ft.status = 'COMPLETED'
-  ORDER BY ft.resolved_at DESC NULLS LAST, ft.deadline_at DESC
-  LIMIT 20
 ),
 telegram_recipients_cte AS (
   SELECT
@@ -467,6 +486,7 @@ telegram_recipients_cte AS (
     tr.is_active,
     tr.created_at
   FROM telegram_recipients tr
+  WHERE $2::boolean = TRUE
   ORDER BY tr.created_at ASC
 ),
 recent_notifications_cte AS (
@@ -489,6 +509,7 @@ recent_notifications_cte AS (
     nq.acknowledged_by_chat_id,
     nq.created_at
   FROM notification_queue nq
+  WHERE $2::boolean = TRUE
   ORDER BY nq.created_at DESC
   LIMIT 30
 ),
@@ -608,6 +629,7 @@ recent_audit_logs_cte AS (
     gal.metadata,
     gal.created_at
   FROM governance_audit_logs gal
+  WHERE $2::boolean = TRUE
   ORDER BY gal.created_at DESC
   LIMIT 50
 ),
@@ -628,6 +650,7 @@ medication_versions_cte AS (
     mv.created_at
   FROM medication_versions mv
   JOIN medications m ON m.id = mv.medication_id
+  WHERE $2::boolean = TRUE
   ORDER BY mv.created_at DESC
   LIMIT 60
 ),
@@ -643,7 +666,8 @@ alert_monitoring_settings_cte AS (
     ams.notify_admin_on_patient_change,
     ams.updated_at
   FROM alert_monitoring_settings ams
-  WHERE ams.id = 1
+  WHERE $2::boolean = TRUE
+    AND ams.id = 1
   LIMIT 1
 ),
 auth_users_cte AS (
@@ -655,6 +679,7 @@ auth_users_cte AS (
     au.is_active,
     au.updated_at
   FROM auth_users au
+  WHERE $2::boolean = TRUE
   ORDER BY CASE WHEN au.role = 'ADMIN' THEN 0 ELSE 1 END, au.username ASC
 )
 SELECT json_build_object(
@@ -680,28 +705,6 @@ SELECT json_build_object(
     (
       SELECT json_agg(utc.item_json ORDER BY utc.scheduled_for ASC, utc.med_name ASC)
       FROM unclustered_today_cte utc
-    ),
-    '[]'::json
-  ),
-  'low_stock_medications', COALESCE(
-    (
-      SELECT json_agg(
-        row_to_json(am)
-        ORDER BY am.days_of_supply_remaining ASC, am.name ASC
-      )
-      FROM active_medications am
-      WHERE am.days_of_supply_remaining IS NOT NULL
-        AND am.days_of_supply_remaining <= 7
-    ),
-    '[]'::json
-  ),
-  'incomplete_medications', COALESCE(
-    (
-      SELECT json_agg(row_to_json(am) ORDER BY am.name ASC)
-      FROM active_medications am
-      WHERE am.current_stock IS NULL
-         OR am.package_price IS NULL
-         OR am.units_per_package IS NULL
     ),
     '[]'::json
   ),
@@ -829,55 +832,137 @@ function normalizeMedList(list: Medication[] | undefined): Medication[] {
   }));
 }
 
+function sanitizeActorForPatient(
+  actor: string | null | undefined
+): string | null {
+  if (!actor) return null;
+  const trimmed = actor.trim();
+  if (!trimmed) return null;
+  if (/admin/i.test(trimmed)) {
+    return "Equipo de cuidado";
+  }
+  const cleaned = trimmed
+    .replace(/\(\s*Paciente\s+(Web|Telegram)\s*\)/gi, "")
+    .trim();
+  return cleaned || "Registro familiar";
+}
+
+function sanitizeEventListForRole(
+  events: ClinicalEventItem[] | undefined,
+  isAdmin: boolean
+): ClinicalEventItem[] {
+  const list = events ?? [];
+  if (isAdmin) return list;
+  return list.map((ev) => ({
+    ...ev,
+    cascade_alerts: [],
+  }));
+}
+
+function sanitizeTopicListForRole(
+  topics: FollowUpTopicItem[] | undefined,
+  isAdmin: boolean
+): FollowUpTopicItem[] {
+  const list = topics ?? [];
+  if (isAdmin) return list;
+  return list.map((topic) => ({
+    ...topic,
+    annotations: (topic.annotations ?? []).map((ann) => ({
+      ...ann,
+      author: sanitizeActorForPatient(ann.author) ?? "Registro familiar",
+    })),
+    cascade_alerts: [],
+  }));
+}
+
+const EMPTY_SNAPSHOT_PAYLOAD: SnapshotSqlPayload = {
+  today_clusters: [],
+  unclustered_today_intakes: [],
+  medications: [],
+  archived_medications: [],
+  clusters: [],
+  upcoming_events: [],
+  completed_events: [],
+  open_topics: [],
+  completed_topics: [],
+  telegram_recipients: [],
+  recent_notifications: [],
+  financial_settings: null,
+  recent_expenses: [],
+  patient_profile: null,
+  care_providers: [],
+  adherence_30d: [],
+  recent_audit_logs: [],
+  medication_versions: [],
+  alert_monitoring_settings: null,
+  auth_users: [],
+};
+
+function parseSnapshotRow(
+  rawSnapshot: SnapshotSqlPayload | string | undefined
+): SnapshotSqlPayload {
+  if (!rawSnapshot) return EMPTY_SNAPSHOT_PAYLOAD;
+  return typeof rawSnapshot === "string"
+    ? (JSON.parse(rawSnapshot) as SnapshotSqlPayload)
+    : rawSnapshot;
+}
+
 export async function getCommandCenterSnapshot(
   targetDateStr?: string,
   viewerRole: UserRole = "ADMIN"
 ): Promise<CommandCenterSnapshot> {
   await ensureInitialized();
+  const isAdmin = viewerRole === "ADMIN";
 
+  const todayStr = getClinicalDateParts("America/Mexico_City").dateStr;
   const trimmed = targetDateStr?.trim();
   const dateStr =
-    trimmed && /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
-      ? trimmed
-      : getClinicalDateParts("America/Mexico_City").dateStr;
+    trimmed && /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? trimmed : todayStr;
 
-  const res = await query<{ snapshot: SnapshotSqlPayload | string }>(
+  let res = await query<{ snapshot: SnapshotSqlPayload | string }>(
     COMMAND_CENTER_SNAPSHOT_SQL,
-    [dateStr]
+    [dateStr, isAdmin]
   );
+  let parsed = parseSnapshotRow(res.rows[0]?.snapshot);
 
-  const rawSnapshot = res.rows[0]?.snapshot;
-  const parsed: SnapshotSqlPayload =
-    typeof rawSnapshot === "string"
-      ? (JSON.parse(rawSnapshot) as SnapshotSqlPayload)
-      : rawSnapshot ?? {
-          today_clusters: [],
-          unclustered_today_intakes: [],
-          low_stock_medications: [],
-          incomplete_medications: [],
-          medications: [],
-          archived_medications: [],
-          clusters: [],
-          upcoming_events: [],
-          completed_events: [],
-          open_topics: [],
-          completed_topics: [],
-          telegram_recipients: [],
-          recent_notifications: [],
-          financial_settings: null,
-          recent_expenses: [],
-          patient_profile: null,
-          care_providers: [],
-          adherence_30d: [],
-          recent_audit_logs: [],
-          medication_versions: [],
-          alert_monitoring_settings: null,
-          auth_users: [],
-        };
+  if (
+    dateStr === todayStr &&
+    (parsed.today_clusters ?? []).length === 0 &&
+    (parsed.unclustered_today_intakes ?? []).length === 0 &&
+    (parsed.medications ?? []).length > 0
+  ) {
+    const { DoseClusteringService } = await import(
+      "./dose-clustering.service"
+    );
+    const genRes =
+      await DoseClusteringService.generateDailyIntakeLogsAndAlerts(todayStr);
+    if (genRes.createdLogs > 0) {
+      res = await query<{ snapshot: SnapshotSqlPayload | string }>(
+        COMMAND_CENTER_SNAPSHOT_SQL,
+        [dateStr, isAdmin]
+      );
+      parsed = parseSnapshotRow(res.rows[0]?.snapshot);
+    }
+  }
 
   const medications = normalizeMedList(parsed.medications);
-  const lowStockMedications = normalizeMedList(parsed.low_stock_medications);
-  const incompleteMedications = normalizeMedList(parsed.incomplete_medications);
+  const lowStockMedications = medications
+    .filter(
+      (m) =>
+        m.days_of_supply_remaining !== null &&
+        m.days_of_supply_remaining <= 7
+    )
+    .sort(
+      (a, b) =>
+        (a.days_of_supply_remaining ?? 0) - (b.days_of_supply_remaining ?? 0) ||
+        a.name.localeCompare(b.name)
+    );
+  const incompleteMedications = medications.filter(
+    (m) =>
+      m.current_stock === null ||
+      m.package_price === null ||
+      m.units_per_package === null
+  );
   const archivedMedications = normalizeMedList(parsed.archived_medications);
 
   const restingMedicationsToday: RestingMedicationToday[] = medications
@@ -895,7 +980,19 @@ export async function getCommandCenterSnapshot(
       active_days_label: formatActiveDaysLabel(med.active_days),
     }));
 
-  const upcomingEvents = parsed.upcoming_events ?? [];
+  const upcomingEvents = sanitizeEventListForRole(
+    parsed.upcoming_events,
+    isAdmin
+  );
+  const completedEvents = sanitizeEventListForRole(
+    parsed.completed_events,
+    isAdmin
+  );
+  const openTopics = sanitizeTopicListForRole(parsed.open_topics, isAdmin);
+  const completedTopics = sanitizeTopicListForRole(
+    parsed.completed_topics,
+    isAdmin
+  );
   const financialSettings =
     parsed.financial_settings ?? DEFAULT_FINANCIAL_SETTINGS;
   const recentExpenses = parsed.recent_expenses ?? [];
@@ -907,7 +1004,6 @@ export async function getCommandCenterSnapshot(
     recentExpenses
   );
 
-  const isAdmin = viewerRole === "ADMIN";
   const dbMode = getDbMode();
   const environment: "VERCEL_PROD" | "VERCEL_PREVIEW" | "LOCAL" =
     process.env.VERCEL === "1"
@@ -916,13 +1012,31 @@ export async function getCommandCenterSnapshot(
         : "VERCEL_PREVIEW"
       : "LOCAL";
   const todayClusters = (parsed.today_clusters ?? []).map((block) =>
-    isAdmin ? block : { ...block, telegram_notification: null }
+    isAdmin
+      ? block
+      : {
+          ...block,
+          telegram_notification: null,
+          items: (block.items ?? []).map((item) => ({
+            ...item,
+            recorded_by: sanitizeActorForPatient(item.recorded_by),
+          })),
+        }
+  );
+  const unclusteredTodayIntakes = (parsed.unclustered_today_intakes ?? []).map(
+    (item) =>
+      isAdmin
+        ? item
+        : {
+            ...item,
+            recorded_by: sanitizeActorForPatient(item.recorded_by),
+          }
   );
 
   return {
     generated_at: new Date().toISOString(),
     target_date: dateStr,
-    db_mode: dbMode,
+    db_mode: isAdmin ? dbMode : "MANAGED",
     telegram_configured: isAdmin
       ? Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim())
       : false,
@@ -937,7 +1051,7 @@ export async function getCommandCenterSnapshot(
         }
       : null,
     today_clusters: todayClusters,
-    unclustered_today_intakes: parsed.unclustered_today_intakes ?? [],
+    unclustered_today_intakes: unclusteredTodayIntakes,
     resting_medications_today: restingMedicationsToday,
     low_stock_medications: lowStockMedications,
     incomplete_medications: incompleteMedications,
@@ -945,9 +1059,9 @@ export async function getCommandCenterSnapshot(
     archived_medications: isAdmin ? archivedMedications : [],
     clusters: parsed.clusters ?? [],
     upcoming_events: upcomingEvents,
-    completed_events: parsed.completed_events ?? [],
-    open_topics: parsed.open_topics ?? [],
-    completed_topics: parsed.completed_topics ?? [],
+    completed_events: completedEvents,
+    open_topics: openTopics,
+    completed_topics: completedTopics,
     telegram_recipients: isAdmin ? parsed.telegram_recipients ?? [] : [],
     recent_notifications: isAdmin ? parsed.recent_notifications ?? [] : [],
     financial_settings: financialSettings,

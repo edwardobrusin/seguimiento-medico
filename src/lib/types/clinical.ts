@@ -514,7 +514,7 @@ export interface SystemDiagnostics {
 export interface CommandCenterSnapshot {
   generated_at: string;
   target_date: string;
-  db_mode: "NEON_POOL" | "LOCAL_POSTGRES";
+  db_mode: "NEON_POOL" | "LOCAL_POSTGRES" | "MANAGED";
   telegram_configured: boolean;
   systemDiagnostics: SystemDiagnostics | null;
   today_clusters: TodayClusterBlock[];

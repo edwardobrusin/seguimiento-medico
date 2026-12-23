@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getActorLabel, requireAdmin } from "@/lib/auth/session";
+import {
+  getActorLabel,
+  requireAdmin,
+  setSessionCookie,
+} from "@/lib/auth/session";
 import { AuthService } from "@/lib/services/auth.service";
 import { formatApiError } from "@/lib/api-error";
 import { NO_STORE_HEADERS, safeRevalidateHome } from "@/lib/vercel-cache";
@@ -19,7 +23,7 @@ const usersActionSchema = z.discriminatedUnion("action", [
     user_id: z.string().uuid(),
     username: optionalNonEmptyString(z.string().trim().min(3).max(64)),
     display_name: optionalNonEmptyString(z.string().trim().min(1).max(120)),
-    new_password: optionalNonEmptyString(z.string().min(6).max(200)),
+    new_password: optionalNonEmptyString(z.string().min(10).max(200)),
   }),
 ]);
 
@@ -37,7 +41,7 @@ export async function POST(req: Request) {
       );
     }
 
-    const user = await AuthService.updateAuthUser(
+    const updated = await AuthService.updateAuthUser(
       body.user_id,
       {
         username: body.username,
@@ -46,8 +50,25 @@ export async function POST(req: Request) {
       },
       getActorLabel(session)
     );
+
+    if (updated.id === session.uid && updated.is_active) {
+      await setSessionCookie({
+        id: updated.id,
+        username: updated.username,
+        displayName: updated.display_name,
+        role: updated.role,
+        sessionVersion: updated.session_version,
+      });
+    }
+
+    const { session_version: _sv, ...publicUser } = updated;
+    void _sv;
+
     safeRevalidateHome();
-    return NextResponse.json({ ok: true, user }, { headers: NO_STORE_HEADERS });
+    return NextResponse.json(
+      { ok: true, user: publicUser },
+      { headers: NO_STORE_HEADERS }
+    );
   } catch (err) {
     const { status, message } = formatApiError(
       err,

@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getActorLabel, requireAdmin, requireSession } from "@/lib/auth/session";
+import { AuthError, getActorLabel, requireSession } from "@/lib/auth/session";
 import { formatApiError } from "@/lib/api-error";
 import { PatientDossierService } from "@/lib/services/patient-dossier.service";
 import { NO_STORE_HEADERS, safeRevalidateHome } from "@/lib/vercel-cache";
@@ -60,13 +60,26 @@ const dossierActionSchema = z.discriminatedUnion("action", [
 
 export async function POST(req: Request) {
   try {
+    const session = await requireSession();
     const raw = await req.json();
     const body = dossierActionSchema.parse(raw);
 
-    const session =
-      body.action === "delete_provider"
-        ? await requireAdmin()
-        : await requireSession();
+    if (body.action === "delete_provider" && session.role !== "ADMIN") {
+      throw new AuthError(
+        403,
+        "No cuentas con autorizacion para eliminar especialistas o proveedores."
+      );
+    }
+    if (
+      body.action === "update_provider" &&
+      body.is_active === false &&
+      session.role !== "ADMIN"
+    ) {
+      throw new AuthError(
+        403,
+        "Solo el administrador puede desactivar especialistas o centros."
+      );
+    }
     const actor = getActorLabel(session);
 
     if (body.action === "update_profile") {
@@ -97,7 +110,8 @@ export async function POST(req: Request) {
       const provider = await PatientDossierService.updateCareProvider(
         body.provider_id,
         body,
-        actor
+        actor,
+        { role: session.role }
       );
       safeRevalidateHome();
       return NextResponse.json(

@@ -1,11 +1,24 @@
 import { ZodError } from "zod";
 import { AuthError } from "./auth/session";
 
+export class DomainError extends Error {
+  status: number;
+  constructor(message: string, status = 400) {
+    super(message);
+    this.name = "DomainError";
+    this.status = status;
+  }
+}
+
 export function formatApiError(
   err: unknown,
   fallback = "Error al procesar la solicitud."
 ): { status: number; message: string } {
   if (err instanceof AuthError) {
+    return { status: err.status, message: err.message };
+  }
+
+  if (err instanceof DomainError) {
     return { status: err.status, message: err.message };
   }
 
@@ -20,12 +33,5 @@ export function formatApiError(
     };
   }
 
-  if (err instanceof Error) {
-    if (err.message.startsWith("CONFIG_ERROR:")) {
-      return { status: 500, message: err.message };
-    }
-    return { status: 400, message: err.message || fallback };
-  }
-
-  return { status: 400, message: fallback };
+  return { status: 500, message: fallback };
 }

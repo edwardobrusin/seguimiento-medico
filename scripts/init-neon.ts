@@ -13,15 +13,15 @@ if (fs.existsSync(envLocalPath)) {
 
 import {
   closeDbForTests,
-  ensureInitialized,
   getDbMode,
+  initializeDatabaseSchemaAndSeed,
   query,
 } from "../src/lib/db/client";
 import { TelegramNotificationService } from "../src/lib/services/telegram-notification.service";
 
 async function main() {
   console.log("DB_MODE:", getDbMode());
-  await ensureInitialized();
+  await initializeDatabaseSchemaAndSeed();
 
   const [meds, events, topics, clusters, expenses, providers] = await Promise.all([
     query<{ c: number }>("SELECT count(*)::int AS c FROM medications"),

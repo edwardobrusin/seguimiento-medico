@@ -126,6 +126,42 @@ BEGIN
     END IF;
 END $$;
 
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_meds_dose_pos'
+    ) THEN
+        ALTER TABLE medications
+        ADD CONSTRAINT chk_meds_dose_pos CHECK (dose_amount > 0);
+    END IF;
+END $$;
+
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_meds_stock_nonneg'
+    ) THEN
+        ALTER TABLE medications
+        ADD CONSTRAINT chk_meds_stock_nonneg CHECK (current_stock IS NULL OR current_stock >= 0);
+    END IF;
+END $$;
+
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_meds_units_pkg_pos'
+    ) THEN
+        ALTER TABLE medications
+        ADD CONSTRAINT chk_meds_units_pkg_pos CHECK (units_per_package IS NULL OR units_per_package > 0);
+    END IF;
+END $$;
+
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_meds_pkg_price_nonneg'
+    ) THEN
+        ALTER TABLE medications
+        ADD CONSTRAINT chk_meds_pkg_price_nonneg CHECK (package_price IS NULL OR package_price >= 0);
+    END IF;
+END $$;
+
 -- 2. Bloques de Agrupacion Horaria (Clusters de Toma Optimizada)
 CREATE TABLE IF NOT EXISTS intake_clusters (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -153,6 +189,7 @@ CREATE TABLE IF NOT EXISTS intake_logs (
     schedule_id UUID REFERENCES medication_schedules(id) ON DELETE SET NULL,
     cluster_id UUID REFERENCES intake_clusters(id) ON DELETE SET NULL,
     scheduled_for TIMESTAMPTZ NOT NULL,
+    scheduled_date_local DATE,
     taken_at TIMESTAMPTZ,
     status intake_status NOT NULL DEFAULT 'PENDING',
     quantity_deducted NUMERIC(10, 2) NOT NULL,
@@ -160,6 +197,36 @@ CREATE TABLE IF NOT EXISTS intake_logs (
     observations TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE intake_logs ADD COLUMN IF NOT EXISTS scheduled_date_local DATE;
+
+UPDATE intake_logs
+SET scheduled_date_local = (scheduled_for AT TIME ZONE 'America/Mexico_City')::date
+WHERE scheduled_date_local IS NULL;
+
+DELETE FROM intake_logs a
+USING intake_logs b
+WHERE a.id <> b.id
+  AND a.schedule_id IS NOT NULL
+  AND a.schedule_id = b.schedule_id
+  AND a.medication_id = b.medication_id
+  AND a.scheduled_date_local = b.scheduled_date_local
+  AND (
+    (CASE WHEN a.status = 'TAKEN' THEN 1 ELSE 0 END) < (CASE WHEN b.status = 'TAKEN' THEN 1 ELSE 0 END)
+    OR (
+      (CASE WHEN a.status = 'TAKEN' THEN 1 ELSE 0 END) = (CASE WHEN b.status = 'TAKEN' THEN 1 ELSE 0 END)
+      AND (a.created_at < b.created_at OR (a.created_at = b.created_at AND a.id::text < b.id::text))
+    )
+  );
+
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_intake_logs_qty_pos'
+    ) THEN
+        ALTER TABLE intake_logs
+        ADD CONSTRAINT chk_intake_logs_qty_pos CHECK (quantity_deducted > 0);
+    END IF;
+END $$;
 
 -- 5. Eventos Clinicos (Citas Medicas, Inyecciones, Estudios - Unicos y Recurrentes)
 CREATE TABLE IF NOT EXISTS clinical_events (
@@ -283,11 +350,14 @@ CREATE TABLE IF NOT EXISTS notification_queue (
     retry_count SMALLINT NOT NULL DEFAULT 0,
     last_error TEXT,
     idempotency_key VARCHAR(180) UNIQUE NOT NULL,
+    locked_until TIMESTAMPTZ,
     sent_at TIMESTAMPTZ,
     acknowledged_at TIMESTAMPTZ,
     acknowledged_by_chat_id VARCHAR(64),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE notification_queue ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ;
 
 -- 10. Configuracion Financiera y Calendario de Pago Quincenal (Singleton)
 CREATE TABLE IF NOT EXISTS financial_settings (
@@ -381,9 +451,19 @@ CREATE TABLE IF NOT EXISTS auth_users (
     display_name VARCHAR(120) NOT NULL,
     role VARCHAR(20) NOT NULL CHECK (role IN ('ADMIN', 'PATIENT')),
     password_hash TEXT NOT NULL,
+    session_version INTEGER NOT NULL DEFAULT 1,
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 1;
+
+CREATE TABLE IF NOT EXISTS auth_login_attempts (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    attempt_key VARCHAR(160) NOT NULL,
+    attempted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    succeeded BOOLEAN NOT NULL DEFAULT FALSE
 );
 
 -- 16. Control de Versiones y Restauracion de Medicamentos (Solo Administrador)
@@ -422,12 +502,26 @@ ON CONFLICT (id) DO NOTHING;
 
 -- Indices Parciales de Alta Velocidad para Neon y PGlite
 CREATE INDEX IF NOT EXISTS idx_meds_low_stock ON medications (days_of_supply_remaining) WHERE is_active = TRUE AND days_of_supply_remaining IS NOT NULL AND days_of_supply_remaining <= 7;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_intake_logs_unique_schedule_day ON intake_logs (medication_id, schedule_id, scheduled_date_local) WHERE schedule_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_clinical_events_unique_parent ON clinical_events (parent_event_id) WHERE parent_event_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_intake_pending_today ON intake_logs (scheduled_for, cluster_id) WHERE status = 'PENDING';
 CREATE INDEX IF NOT EXISTS idx_events_upcoming ON clinical_events (event_datetime) WHERE is_completed = FALSE;
 CREATE INDEX IF NOT EXISTS idx_topics_open ON follow_up_topics (deadline_at, status) WHERE status != 'COMPLETED';
-CREATE INDEX IF NOT EXISTS idx_notifications_dispatch ON notification_queue (trigger_at, retry_count) WHERE status = 'QUEUED' AND retry_count < 5;
+DROP INDEX IF EXISTS idx_notifications_dispatch;
+CREATE INDEX IF NOT EXISTS idx_notifications_dispatch ON notification_queue (trigger_at, locked_until, retry_count) WHERE status = 'QUEUED' AND retry_count < 5;
+CREATE INDEX IF NOT EXISTS idx_auth_login_attempts_key_time ON auth_login_attempts (attempt_key, attempted_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_auth_users_lower_username ON auth_users (LOWER(username));
 CREATE INDEX IF NOT EXISTS idx_telegram_active_recipients ON telegram_recipients (telegram_chat_id) WHERE is_active = TRUE;
 CREATE INDEX IF NOT EXISTS idx_expenses_active_date ON medical_expenses (expense_date DESC) WHERE status != 'CANCELLED';
 CREATE INDEX IF NOT EXISTS idx_audit_recent ON governance_audit_logs (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_med_versions_med ON medication_versions (medication_id, version_number DESC);
 CREATE INDEX IF NOT EXISTS idx_med_versions_unreviewed ON medication_versions (created_at DESC) WHERE reviewed_by_admin = FALSE;
+CREATE INDEX IF NOT EXISTS idx_intake_logs_date_cluster ON intake_logs (scheduled_date_local, cluster_id);
+CREATE INDEX IF NOT EXISTS idx_intake_logs_scheduled_for ON intake_logs (scheduled_for DESC);
+CREATE INDEX IF NOT EXISTS idx_notifications_source ON notification_queue (source_type, source_id, trigger_at ASC);
+CREATE INDEX IF NOT EXISTS idx_notifications_created_desc ON notification_queue (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_med_versions_created_desc ON medication_versions (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_entity_action ON governance_audit_logs (entity_type, entity_id, action, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_expenses_date_created ON medical_expenses (expense_date DESC, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_topic_annotations_topic ON topic_annotations (topic_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_events_active_med ON clinical_events (medication_id) WHERE is_completed = FALSE AND medication_id IS NOT NULL;

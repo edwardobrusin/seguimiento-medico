@@ -1,6 +1,6 @@
 import type { DbExecutor } from "./client";
 import { ensureDefaultAuthUsers } from "../auth/seed-users";
-import { getClinicalDateParts } from "../utils";
+import { escapeHtml, getClinicalDateParts } from "../utils";
 
 function formatClusterMessageHtml(
   label: string,
@@ -10,14 +10,14 @@ function formatClusterMessageHtml(
 ): string {
   const lines = items.map(
     (item, idx) =>
-      `<b>${idx + 1}. ${item.name}</b> | Dosis: ${item.dose} | Regla: ${item.ruleLabel}`
+      `<b>${idx + 1}. ${escapeHtml(item.name)}</b> | Dosis: ${escapeHtml(item.dose)} | Regla: ${escapeHtml(item.ruleLabel)}`
   );
   return [
-    `<b>[${label.toUpperCase()} - ${timeHHMM}]</b>`,
+    `<b>[${escapeHtml(label.toUpperCase())} - ${escapeHtml(timeHHMM)}]</b>`,
     "----------------------------------------",
     ...lines,
     "----------------------------------------",
-    `Estado: ${statusLabel}`,
+    `Estado: ${escapeHtml(statusLabel)}`,
   ].join("\n");
 }
 
@@ -222,23 +222,23 @@ export async function seedClinicalDatabaseIfEmpty(
 
   if (isWeekday) {
     await db.query(
-      `INSERT INTO intake_logs (medication_id, schedule_id, cluster_id, scheduled_for, status, quantity_deducted)
-       VALUES ($1, $2, $3, (($4 || ' 08:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), 'PENDING', 1)`,
+      `INSERT INTO intake_logs (medication_id, schedule_id, cluster_id, scheduled_for, scheduled_date_local, status, quantity_deducted)
+       VALUES ($1, $2, $3, (($4 || ' 08:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), $4::date, 'PENDING', 1)`,
       [lefluId, sLeflu.rows[0].id, clusterDesayunoId, todayStr]
     );
   }
 
   await db.query(
-    `INSERT INTO intake_logs (medication_id, schedule_id, cluster_id, scheduled_for, status, quantity_deducted)
+    `INSERT INTO intake_logs (medication_id, schedule_id, cluster_id, scheduled_for, scheduled_date_local, status, quantity_deducted)
      VALUES
-     ($1, $2, $3, (($15 || ' 08:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), 'PENDING', 2),
-     ($4, $5, $3, (($15 || ' 08:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), 'PENDING', 1),
-     ($6, $7, $3, (($15 || ' 08:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), 'PENDING', 1),
-     ($8, $9, $3, (($15 || ' 08:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), 'PENDING', 3),
-     ($6, $10, $11, (($15 || ' 15:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), 'PENDING', 1),
-     ($8, $12, $13, (($15 || ' 21:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), 'PENDING', 3),
-     ($6, $14, $13, (($15 || ' 21:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), 'PENDING', 1),
-     ($16, $17, $13, (($15 || ' 21:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), 'PENDING', 1)`,
+     ($1, $2, $3, (($15 || ' 08:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), $15::date, 'PENDING', 2),
+     ($4, $5, $3, (($15 || ' 08:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), $15::date, 'PENDING', 1),
+     ($6, $7, $3, (($15 || ' 08:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), $15::date, 'PENDING', 1),
+     ($8, $9, $3, (($15 || ' 08:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), $15::date, 'PENDING', 3),
+     ($6, $10, $11, (($15 || ' 15:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), $15::date, 'PENDING', 1),
+     ($8, $12, $13, (($15 || ' 21:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), $15::date, 'PENDING', 3),
+     ($6, $14, $13, (($15 || ' 21:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), $15::date, 'PENDING', 1),
+     ($16, $17, $13, (($15 || ' 21:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), $15::date, 'PENDING', 1)`,
     [
       omegaId,
       sOmega.rows[0].id,

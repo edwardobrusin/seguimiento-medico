@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { cookies } from "next/headers";
+import { query, type DbExecutor } from "@/lib/db/client";
 import type { UserRole } from "@/lib/types/clinical";
 
 export const SESSION_COOKIE_NAME = "clinical_session";
@@ -10,6 +11,7 @@ export interface AuthSession {
   username: string;
   displayName: string;
   role: UserRole;
+  sv: number;
   exp: number;
 }
 
@@ -21,20 +23,24 @@ export class AuthError extends Error {
   }
 }
 
-function getSessionSecret(): string {
-  const configured =
-    process.env.AUTH_SESSION_SECRET?.trim() ||
-    process.env.CRON_SECRET?.trim() ||
-    process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
+function isProductionRuntime(): boolean {
+  return process.env.NODE_ENV === "production" || process.env.VERCEL === "1";
+}
 
-  if (configured) {
+function getSessionSecret(): string {
+  const configured = process.env.AUTH_SESSION_SECRET?.trim();
+
+  if (isProductionRuntime()) {
+    if (!configured || configured.length < 32) {
+      throw new Error(
+        "CONFIG_ERROR: AUTH_SESSION_SECRET es obligatoria (>= 32 caracteres) en produccion para firmar sesiones."
+      );
+    }
     return configured;
   }
 
-  if (process.env.NODE_ENV === "production") {
-    throw new Error(
-      "AUTH_SESSION_SECRET es obligatoria en produccion para firmar sesiones."
-    );
+  if (configured) {
+    return configured;
   }
 
   return "clinical-local-dev-session-secret";
@@ -51,12 +57,14 @@ export function createSessionToken(user: {
   username: string;
   displayName: string;
   role: UserRole;
+  sessionVersion?: number;
 }): string {
   const payload: AuthSession = {
     uid: user.id,
     username: user.username,
     displayName: user.displayName,
     role: user.role,
+    sv: user.sessionVersion ?? 1,
     exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
   };
   const b64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
@@ -75,8 +83,8 @@ export function verifySessionToken(
   const sig = token.slice(dotIdx + 1);
   if (!b64 || !sig) return null;
 
-  const expectedSig = signPayload(b64);
   try {
+    const expectedSig = signPayload(b64);
     const a = Buffer.from(sig, "utf8");
     const b = Buffer.from(expectedSig, "utf8");
     if (a.length !== b.length || !timingSafeEqual(a, b)) {
@@ -89,8 +97,13 @@ export function verifySessionToken(
       !parsed ||
       typeof parsed.uid !== "string" ||
       typeof parsed.username !== "string" ||
+      typeof parsed.displayName !== "string" ||
       (parsed.role !== "ADMIN" && parsed.role !== "PATIENT") ||
-      typeof parsed.exp !== "number"
+      typeof parsed.sv !== "number" ||
+      !Number.isInteger(parsed.sv) ||
+      parsed.sv < 1 ||
+      typeof parsed.exp !== "number" ||
+      !Number.isFinite(parsed.exp)
     ) {
       return null;
     }
@@ -103,11 +116,43 @@ export function verifySessionToken(
   }
 }
 
+export async function validateSessionAgainstDb(
+  parsed: AuthSession,
+  executor: Pick<DbExecutor, "query"> = { query }
+): Promise<AuthSession | null> {
+  const res = await executor.query<{
+    id: string;
+    username: string;
+    display_name: string;
+    role: UserRole;
+    is_active: boolean;
+    session_version: number;
+  }>(
+    `SELECT id, username, display_name, role, is_active, session_version
+     FROM auth_users
+     WHERE id = $1::uuid
+     LIMIT 1`,
+    [parsed.uid]
+  );
+  const row = res.rows[0];
+  if (!row || !row.is_active || Number(row.session_version) !== parsed.sv) {
+    return null;
+  }
+  return {
+    ...parsed,
+    username: row.username,
+    displayName: row.display_name,
+    role: row.role,
+    sv: Number(row.session_version),
+  };
+}
+
 export async function setSessionCookie(user: {
   id: string;
   username: string;
   displayName: string;
   role: UserRole;
+  sessionVersion?: number;
 }): Promise<void> {
   const token = createSessionToken(user);
   const store = await cookies();
@@ -115,7 +160,7 @@ export async function setSessionCookie(user: {
     httpOnly: true,
     sameSite: "lax",
     path: "/",
-    secure: process.env.NODE_ENV === "production",
+    secure: isProductionRuntime(),
     maxAge: SESSION_TTL_SECONDS,
   });
 }
@@ -126,7 +171,7 @@ export async function clearSessionCookie(): Promise<void> {
     httpOnly: true,
     sameSite: "lax",
     path: "/",
-    secure: process.env.NODE_ENV === "production",
+    secure: isProductionRuntime(),
     maxAge: 0,
   });
 }
@@ -135,7 +180,9 @@ export async function getServerSession(): Promise<AuthSession | null> {
   try {
     const store = await cookies();
     const raw = store.get(SESSION_COOKIE_NAME)?.value;
-    return verifySessionToken(raw);
+    const parsed = verifySessionToken(raw);
+    if (!parsed) return null;
+    return await validateSessionAgainstDb(parsed);
   } catch {
     return null;
   }
