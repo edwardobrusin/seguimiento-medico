@@ -22,6 +22,7 @@ import type {
   MedicationVersionItem,
   NotificationQueueItem,
   PatientProfile,
+  PatientWeightLog,
   RestingMedicationToday,
   TelegramRecipient,
   TodayClusterBlock,
@@ -34,7 +35,7 @@ import {
 
 const DEFAULT_PATIENT_PROFILE: PatientProfile = {
   id: 1,
-  full_name: "Paciente (Papa)",
+  full_name: "Expediente Personal",
   birth_date: null,
   blood_type: null,
   weight_kg: null,
@@ -65,6 +66,7 @@ interface SnapshotSqlPayload {
   financial_settings: FinancialSettings | null;
   recent_expenses: MedicalExpense[];
   patient_profile: PatientProfile | null;
+  weight_logs: PatientWeightLog[];
   care_providers: CareProvider[];
   adherence_30d: MedicationAdherenceSummary[];
   recent_audit_logs: GovernanceAuditLog[];
@@ -579,6 +581,19 @@ patient_profile_cte AS (
   WHERE pp.id = 1
   LIMIT 1
 ),
+weight_logs_cte AS (
+  SELECT
+    pwl.id,
+    pwl.recorded_date_local::text AS recorded_date_local,
+    pwl.weight_kg::float8 AS weight_kg,
+    pwl.note,
+    pwl.recorded_by,
+    pwl.created_at,
+    pwl.updated_at
+  FROM patient_weight_logs pwl
+  ORDER BY pwl.recorded_date_local DESC
+  LIMIT 90
+),
 care_providers_cte AS (
   SELECT
     cp.id,
@@ -786,6 +801,13 @@ SELECT json_build_object(
     '[]'::json
   ),
   'patient_profile', (SELECT row_to_json(pp) FROM patient_profile_cte pp),
+  'weight_logs', COALESCE(
+    (
+      SELECT json_agg(row_to_json(wl) ORDER BY wl.recorded_date_local DESC)
+      FROM weight_logs_cte wl
+    ),
+    '[]'::json
+  ),
   'care_providers', COALESCE(
     (
       SELECT json_agg(row_to_json(cp) ORDER BY cp.specialty ASC, cp.name ASC)
@@ -841,6 +863,9 @@ function sanitizeActorForPatient(
   if (/admin/i.test(trimmed)) {
     return "Equipo de cuidado";
   }
+  if (/papa|titular/i.test(trimmed)) {
+    return "Cuenta Personal";
+  }
   const cleaned = trimmed
     .replace(/\(\s*Paciente\s+(Web|Telegram)\s*\)/gi, "")
     .trim();
@@ -890,6 +915,7 @@ const EMPTY_SNAPSHOT_PAYLOAD: SnapshotSqlPayload = {
   financial_settings: null,
   recent_expenses: [],
   patient_profile: null,
+  weight_logs: [],
   care_providers: [],
   adherence_30d: [],
   recent_audit_logs: [],
@@ -1068,6 +1094,15 @@ export async function getCommandCenterSnapshot(
     financial_plan: financialPlan,
     recent_expenses: recentExpenses,
     patient_profile: parsed.patient_profile ?? DEFAULT_PATIENT_PROFILE,
+    weight_logs: (parsed.weight_logs ?? []).map((entry) =>
+      isAdmin
+        ? entry
+        : {
+            ...entry,
+            recorded_by:
+              sanitizeActorForPatient(entry.recorded_by) ?? "Cuenta Personal",
+          }
+    ),
     care_providers: parsed.care_providers ?? [],
     adherence_30d: parsed.adherence_30d ?? [],
     recent_audit_logs: isAdmin ? parsed.recent_audit_logs ?? [] : [],

@@ -12,7 +12,6 @@ import {
   Info,
   PackagePlus,
   Plus,
-  RefreshCw,
   RotateCcw,
   SlidersHorizontal,
   Trash2,
@@ -45,7 +44,6 @@ import {
   formatCurrencyMxn,
   formatShortTime,
   getLocalDateIso,
-  parseOptionalNumberInput,
 } from "@/lib/utils";
 import { ClinicalModal } from "./ClinicalModal";
 import { IconActionButton } from "./IconActionButton";
@@ -104,7 +102,6 @@ interface MedicationsInventoryViewProps {
   onDeleteMedication: (medicationId: string) => Promise<void>;
   onRestoreVersion: (medicationId: string, versionId: string) => Promise<void>;
   onMarkVersionReviewed: (versionId: string) => Promise<void>;
-  onGenerateTodayLogs: (overrideDate?: string) => Promise<void>;
   onCreateCluster: (payload: {
     label: string;
     anchor_time: string;
@@ -124,11 +121,46 @@ interface MedicationsInventoryViewProps {
 
 const DEFAULT_SLOT_DEFAULTS = ["08:00", "15:00", "21:00", "23:00", "06:00", "12:00"];
 
-function parseOptionalNumber(raw: string): number | null {
+type ParsedOptionalNumber =
+  | { ok: true; value: number | null }
+  | { ok: false; value: null };
+
+function parseOptionalNumber(raw: string): ParsedOptionalNumber {
   const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const n = Number(trimmed);
-  return Number.isFinite(n) ? n : null;
+  if (!trimmed) {
+    return { ok: true, value: null };
+  }
+
+  let normalized = trimmed.replace(/\s+/g, "").replace(/^\$/, "");
+  if (!normalized) {
+    return { ok: false, value: null };
+  }
+
+  const hasComma = normalized.includes(",");
+  const hasDot = normalized.includes(".");
+
+  if (hasComma && hasDot) {
+    if (normalized.lastIndexOf(".") > normalized.lastIndexOf(",")) {
+      normalized = normalized.replace(/,/g, "");
+    } else {
+      normalized = normalized.replace(/\./g, "").replace(",", ".");
+    }
+  } else if (hasComma) {
+    const commaMatches = normalized.match(/,/g) ?? [];
+    if (commaMatches.length === 1 && /,\d{1,2}$/.test(normalized)) {
+      normalized = normalized.replace(",", ".");
+    } else if (/^-?\d{1,3}(,\d{3})+$/.test(normalized)) {
+      normalized = normalized.replace(/,/g, "");
+    } else {
+      return { ok: false, value: null };
+    }
+  }
+
+  const n = Number(normalized);
+  if (!Number.isFinite(n)) {
+    return { ok: false, value: null };
+  }
+  return { ok: true, value: n };
 }
 
 function buildInitialSlots(count: number, clusterAnchors: string[]): string[] {
@@ -153,7 +185,6 @@ export function MedicationsInventoryView({
   onDeleteMedication,
   onRestoreVersion,
   onMarkVersionReviewed,
-  onGenerateTodayLogs,
   onCreateCluster,
   onUpdateCluster,
   onDeleteCluster,
@@ -278,7 +309,11 @@ export function MedicationsInventoryView({
 
   // Preview rate in Create/Edit modal
   const previewRate = useMemo(() => {
-    const doseNum = parseOptionalNumber(medDose) ?? 1;
+    const parsedDose = parseOptionalNumber(medDose);
+    const doseNum =
+      parsedDose.ok && parsedDose.value !== null && parsedDose.value > 0
+        ? parsedDose.value
+        : 1;
     const freqNum = Math.max(1, Number.parseInt(medFreqVal || "1", 10) || 1);
     const daysArg =
       medFreqType === "DAILY_SLOTS" || medFreqType === "FIXED_HOURS"
@@ -288,9 +323,11 @@ export function MedicationsInventoryView({
   }, [medDose, medFreqType, medFreqVal, medActiveDays]);
 
   const previewSupplyDays = useMemo(() => {
-    const stockNum = parseOptionalNumber(medStock);
-    if (stockNum === null || previewRate <= 0) return null;
-    return Number((stockNum / previewRate).toFixed(1));
+    const parsedStock = parseOptionalNumber(medStock);
+    if (!parsedStock.ok || parsedStock.value === null || previewRate <= 0) {
+      return null;
+    }
+    return Number((parsedStock.value / previewRate).toFixed(1));
   }, [medStock, previewRate]);
 
   function openCreateMedicationModal() {
@@ -422,8 +459,8 @@ export function MedicationsInventoryView({
     }
 
     const parsedDose = parseOptionalNumber(medDose);
-    if (parsedDose === null || parsedDose <= 0) {
-      setMedFormError("La dosis por toma debe ser mayor a 0 (ej. 1 o 0.5).");
+    if (!parsedDose.ok || parsedDose.value === null || parsedDose.value <= 0) {
+      setMedFormError("La dosis por toma debe ser un numero valido mayor a 0 (ej. 1 o 0.5).");
       return;
     }
 
@@ -434,19 +471,31 @@ export function MedicationsInventoryView({
     }
 
     const parsedStock = parseOptionalNumber(medStock);
-    if (parsedStock !== null && parsedStock < 0) {
+    if (!parsedStock.ok) {
+      setMedFormError("El inventario actual no tiene un formato numerico valido.");
+      return;
+    }
+    if (parsedStock.value !== null && parsedStock.value < 0) {
       setMedFormError("El inventario actual no puede ser negativo.");
       return;
     }
 
     const parsedUnitsPkg = parseOptionalNumber(medUnitsPkg);
-    if (parsedUnitsPkg !== null && parsedUnitsPkg <= 0) {
+    if (!parsedUnitsPkg.ok) {
+      setMedFormError("Las unidades por caja no tienen un formato numerico valido.");
+      return;
+    }
+    if (parsedUnitsPkg.value !== null && parsedUnitsPkg.value <= 0) {
       setMedFormError("Las unidades por caja deben ser mayores a 0.");
       return;
     }
 
     const parsedPrice = parseOptionalNumber(medPrice);
-    if (parsedPrice !== null && parsedPrice < 0) {
+    if (!parsedPrice.ok) {
+      setMedFormError("El precio por caja no tiene un formato numerico valido.");
+      return;
+    }
+    if (parsedPrice.value !== null && parsedPrice.value < 0) {
       setMedFormError("El precio por caja no puede ser negativo.");
       return;
     }
@@ -468,10 +517,10 @@ export function MedicationsInventoryView({
       name: trimmedName,
       active_ingredient: medIngredient.trim() || null,
       presentation: medPresentation.trim() || "Tabletas",
-      units_per_package: parsedUnitsPkg,
-      package_price: parsedPrice,
-      dose_amount: parsedDose,
-      current_stock: parsedStock,
+      units_per_package: parsedUnitsPkg.value,
+      package_price: parsedPrice.value,
+      dose_amount: parsedDose.value,
+      current_stock: parsedStock.value,
       frequency_type: medFreqType,
       frequency_value: parsedFreqVal,
       tolerance_window_mins: Math.max(0, Math.min(180, safeTolerance)),
@@ -531,37 +580,41 @@ export function MedicationsInventoryView({
     if (!restockTarget) return;
     setRestockError(null);
 
-    const qty = parseOptionalNumber(restockQty);
-    if (qty === null || qty <= 0) {
+    const qtyParsed = parseOptionalNumber(restockQty);
+    if (!qtyParsed.ok || qtyParsed.value === null || qtyParsed.value <= 0) {
       setRestockError("Ingresa una cantidad valida mayor a 0.");
       return;
     }
 
-    const unitsPkgParsed = parseOptionalNumberInput(restockUnitsPkg);
-    if (
-      !unitsPkgParsed.valid ||
-      (unitsPkgParsed.value !== null && unitsPkgParsed.value <= 0)
-    ) {
+    const unitsPkgParsed = parseOptionalNumber(restockUnitsPkg);
+    if (!unitsPkgParsed.ok) {
+      setRestockError("Las unidades por caja no tienen un formato numerico valido.");
+      return;
+    }
+    if (unitsPkgParsed.value !== null && unitsPkgParsed.value <= 0) {
       setRestockError("Las unidades por caja deben ser mayores a 0.");
       return;
     }
-    const pkgPriceParsed = parseOptionalNumberInput(restockPkgPrice);
-    if (
-      !pkgPriceParsed.valid ||
-      (pkgPriceParsed.value !== null && pkgPriceParsed.value < 0)
-    ) {
+    const pkgPriceParsed = parseOptionalNumber(restockPkgPrice);
+    if (!pkgPriceParsed.ok) {
+      setRestockError("El precio por caja no tiene un formato numerico valido.");
+      return;
+    }
+    if (pkgPriceParsed.value !== null && pkgPriceParsed.value < 0) {
       setRestockError("El precio por caja no puede ser negativo.");
       return;
     }
-    const expenseParsed = parseOptionalNumberInput(restockExpenseAmount);
-    if (
-      !expenseParsed.valid ||
-      (expenseParsed.value !== null && expenseParsed.value < 0)
-    ) {
+    const expenseParsed = parseOptionalNumber(restockExpenseAmount);
+    if (!expenseParsed.ok) {
+      setRestockError("El total pagado no tiene un formato numerico valido.");
+      return;
+    }
+    if (expenseParsed.value !== null && expenseParsed.value < 0) {
       setRestockError("El total pagado no puede ser negativo.");
       return;
     }
 
+    const qty = qtyParsed.value;
     const unitsPkg = unitsPkgParsed.value;
     const pkgPrice = pkgPriceParsed.value;
     const expenseAmt = expenseParsed.value;
@@ -601,11 +654,16 @@ export function MedicationsInventoryView({
     if (!adjustTarget) return;
     setAdjustError(null);
 
-    const exact = adjustUnknown ? null : parseOptionalNumber(adjustStockVal);
-    if (!adjustUnknown && (exact === null || exact < 0)) {
+    const exactParsed = adjustUnknown ? { ok: true as const, value: null } : parseOptionalNumber(adjustStockVal);
+    if (!adjustUnknown && !exactParsed.ok) {
+      setAdjustError("El conteo fisico no tiene un formato numerico valido.");
+      return;
+    }
+    if (!adjustUnknown && (exactParsed.value === null || exactParsed.value < 0)) {
       setAdjustError("Ingresa un conteo fisico mayor o igual a 0.");
       return;
     }
+    const exact = exactParsed.value;
 
     setSavingAdjust(true);
     try {
@@ -724,24 +782,6 @@ export function MedicationsInventoryView({
             />
 
             <IconActionButton
-              icon={RefreshCw}
-              label="Sincronizar y generar tomas pendientes de hoy"
-              shortLabel="Generar tomas"
-              tone="info"
-              loading={busyKey === "gen-today"}
-              onClick={async () => {
-                setBusyKey("gen-today");
-                try {
-                  await onGenerateTodayLogs();
-                } catch {
-                  // Toast global
-                } finally {
-                  setBusyKey(null);
-                }
-              }}
-            />
-
-            <IconActionButton
               icon={Plus}
               label="Registrar nuevo medicamento en el catalogo"
               shortLabel="Nuevo Medicamento"
@@ -751,9 +791,9 @@ export function MedicationsInventoryView({
           </div>
         </div>
 
-        {/* Barra de Busqueda + Leyenda de Simbolos */}
+        {/* Barra de Busqueda */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#E2E8F0]">
-          <div className="flex flex-wrap items-center gap-3 flex-1 min-w-[240px]">
+          <div className="flex flex-wrap items-center gap-3 w-full sm:flex-1">
             <label htmlFor="med-search" className="sr-only">
               Buscar medicamento, principio activo o farmacia
             </label>
@@ -763,7 +803,7 @@ export function MedicationsInventoryView({
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               placeholder="Buscar por nombre, principio activo o farmacia..."
-              className="clinical-input max-w-md bg-white border border-[#CBD5E1] px-3 text-[14px]"
+              className="clinical-input w-full max-w-md bg-white border border-[#CBD5E1] px-3 text-[14px]"
             />
 
             {isAdmin && snapshot.archived_medications.length > 0 && (
@@ -776,37 +816,6 @@ export function MedicationsInventoryView({
                   ? "Ocultar archivados"
                   : `Ver archivados (${snapshot.archived_medications.length})`}
               </button>
-            )}
-          </div>
-
-          <div
-            aria-label="Guia visual de acciones"
-            className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[12px] text-[#475569] bg-[#F8FAFC] border border-[#E2E8F0] px-3 py-2 rounded-[6px]"
-          >
-            <span className="font-semibold text-[#0F172A]">Simbolos:</span>
-            <span className="inline-flex items-center gap-1">
-              <PackagePlus className="w-3.5 h-3.5 text-[#065F46]" aria-hidden="true" />
-              Restock
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <SlidersHorizontal className="w-3.5 h-3.5 text-[#0E7490]" aria-hidden="true" />
-              Ajuste stock
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <Edit3 className="w-3.5 h-3.5 text-[#334155]" aria-hidden="true" />
-              Editar esquema
-            </span>
-            {isAdmin && (
-              <>
-                <span className="inline-flex items-center gap-1">
-                  <History className="w-3.5 h-3.5 text-[#92400E]" aria-hidden="true" />
-                  Versiones
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <Archive className="w-3.5 h-3.5 text-[#92400E]" aria-hidden="true" />
-                  Archivar
-                </span>
-              </>
             )}
           </div>
         </div>
@@ -825,8 +834,16 @@ export function MedicationsInventoryView({
               med.days_of_supply_remaining !== null &&
               med.days_of_supply_remaining <= med.safety_buffer_days;
             const isUnknownStock = med.current_stock === null;
-            const isUnknownPrice =
-              med.package_price === null || med.units_per_package === null;
+            const missingUnits = med.units_per_package === null;
+            const missingPrice = med.package_price === null;
+            const missingCommercialLabel =
+              missingUnits && missingPrice
+                ? "[UNIDADES Y PRECIO PENDIENTES]"
+                : missingUnits
+                ? "[UNIDADES/CAJA PENDIENTE]"
+                : missingPrice
+                ? "[PRECIO PENDIENTE]"
+                : null;
             const isEventLinked =
               (med.frequency_type === "INTERVAL_DAYS" ||
                 med.frequency_type === "INTERVAL_WEEKS") &&
@@ -873,8 +890,8 @@ export function MedicationsInventoryView({
                           tone="ok"
                         />
                       )}
-                      {isUnknownPrice && (
-                        <StatusBadge label="[PRECIO PENDIENTE]" tone="info" />
+                      {missingCommercialLabel && (
+                        <StatusBadge label={missingCommercialLabel} tone="info" />
                       )}
                     </div>
 

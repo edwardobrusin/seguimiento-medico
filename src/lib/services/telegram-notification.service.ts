@@ -185,6 +185,7 @@ const UUID_REGEX =
 const DATE_STR_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 
 const WEEKLY_REPORT_SOURCE_UUID = "00000000-0000-0000-0000-000000000001";
+const WEIGHT_REMINDER_SOURCE_UUID = "00000000-0000-0000-0000-000000000002";
 
 const DEFAULT_MONITORING_SETTINGS: AlertMonitoringSettings = {
   id: 1,
@@ -307,6 +308,8 @@ export function recipientMatchesSourceType(
       return isAdmin && Boolean(recipient.receive_weekly_report);
     case "PATIENT_CHANGE_ALERT":
       return isAdmin && Boolean(recipient.receive_change_alerts);
+    case "WEIGHT_REMINDER":
+      return recipient.role === "PATIENT" && recipient.receive_med_reminders;
     default:
       return isAdmin;
   }
@@ -993,6 +996,78 @@ export class TelegramNotificationService {
     return { queued: true, idempotencyKey };
   }
 
+  /**
+   * Encola el recordatorio semanal de peso (exclusivo para PATIENT) si no hay
+   * registro en los ultimos 7 dias y aun no se emitio en la semana ISO actual.
+   */
+  static async evaluateWeightReminderSchedule(
+    now: Date = new Date(),
+    options?: {
+      skipRecentWeightCheck?: boolean;
+      skipExistingCheck?: boolean;
+    }
+  ): Promise<{ queued: boolean; idempotencyKey?: string }> {
+    const parts = getClinicalDateParts("America/Mexico_City", now);
+    if (parts.hour < 12) {
+      return { queued: false };
+    }
+
+    const idempotencyKey = `WEIGHT_REMINDER_${parts.isoWeekKey}`;
+    if (!options?.skipRecentWeightCheck) {
+      const recentRes = await query<{ exists: boolean }>(
+        `SELECT EXISTS (
+           SELECT 1
+           FROM patient_weight_logs
+           WHERE recorded_date_local >= ($1::date - 6)
+         ) AS exists`,
+        [parts.dateStr]
+      );
+      if (recentRes.rows[0]?.exists) {
+        return { queued: false };
+      }
+    }
+
+    if (!options?.skipExistingCheck) {
+      const existing = await query<{ id: string }>(
+        `SELECT id
+         FROM notification_queue
+         WHERE source_type = 'WEIGHT_REMINDER'
+           AND idempotency_key = $1
+         LIMIT 1`,
+        [idempotencyKey]
+      );
+      if (existing.rows.length > 0) {
+        return { queued: false };
+      }
+    }
+
+    const messageHtml =
+      `<b>[RECORDATORIO SEMANAL DE PESO]</b>\n` +
+      `No hay un registro de peso en los ultimos 7 dias.\n` +
+      `Puedes actualizar tu peso de hoy desde la seccion <b>Expediente</b> de la aplicacion.`;
+
+    const insRes = await query<{ id: string }>(
+      `INSERT INTO notification_queue (
+         source_type, source_id, stage, trigger_at, status,
+         title, message, callback_action_payload, idempotency_key
+       ) VALUES (
+         'WEIGHT_REMINDER', $1::uuid, 'DAY_OF', NOW(), 'QUEUED',
+         $2, $3, $4, $5
+       )
+       ON CONFLICT (idempotency_key) DO NOTHING
+       RETURNING id`,
+      [
+        WEIGHT_REMINDER_SOURCE_UUID,
+        `[RECORDATORIO SEMANAL DE PESO - ${parts.isoWeekKey}]`,
+        messageHtml,
+        truncateCallbackData(`ack_notif:${idempotencyKey}`),
+        idempotencyKey,
+      ]
+    );
+
+    return { queued: (insRes.rowCount ?? 0) > 0, idempotencyKey };
+  }
+
   static async queueWeeklyReportNow(actor = "Admin Web"): Promise<{
     dispatched: number;
     reportHtml: string;
@@ -1348,6 +1423,7 @@ export class TelegramNotificationService {
     const cdmxParts = getClinicalDateParts("America/Mexico_City", now);
     const todayStr = cdmxParts.dateStr;
     const weeklyKeyCdmx = `WEEKLY_REPORT_${cdmxParts.isoWeekKey}`;
+    const weightReminderKeyCdmx = `WEIGHT_REMINDER_${cdmxParts.isoWeekKey}`;
     const botToken = getBotToken();
     const mode: "LIVE_TELEGRAM" | "SIMULATED_LOCAL" = botToken
       ? "LIVE_TELEGRAM"
@@ -1358,6 +1434,8 @@ export class TelegramNotificationService {
       has_today_logs: boolean;
       has_today_med_notifs: boolean;
       has_weekly_report: boolean;
+      has_recent_weight: boolean;
+      has_weekly_weight_reminder: boolean;
       has_due_queue: boolean;
       earliest_pending_anchor_mins: number | null;
     };
@@ -1401,6 +1479,17 @@ export class TelegramNotificationService {
            ) AS has_weekly_report,
            EXISTS (
              SELECT 1
+             FROM patient_weight_logs pwl
+             WHERE pwl.recorded_date_local >= ($1::date - 6)
+           ) AS has_recent_weight,
+           EXISTS (
+             SELECT 1
+             FROM notification_queue nq
+             WHERE nq.source_type = 'WEIGHT_REMINDER'
+               AND nq.idempotency_key = $3
+           ) AS has_weekly_weight_reminder,
+           EXISTS (
+             SELECT 1
              FROM notification_queue nq
              WHERE nq.status = 'QUEUED'
                AND nq.trigger_at <= NOW()
@@ -1440,7 +1529,7 @@ export class TelegramNotificationService {
          FROM alert_monitoring_settings ams
          WHERE ams.id = 1
          LIMIT 1`,
-        [todayStr, weeklyKeyCdmx]
+        [todayStr, weeklyKeyCdmx, weightReminderKeyCdmx]
       );
       preflight = preflightRes.rows[0] ?? null;
     } catch (err) {
@@ -1555,6 +1644,31 @@ export class TelegramNotificationService {
         preflightErrors.push({
           id: "PREFLIGHT_WEEKLY_REPORT",
           title: "Programacion de reporte semanal",
+          error: redactTelegramToken(
+            err instanceof Error ? err.message : "Error desconocido"
+          ),
+        });
+      }
+    }
+
+    const shouldCheckWeightReminder =
+      cdmxParts.hour >= 12 &&
+      (!preflight ||
+        (!preflight.has_recent_weight && !preflight.has_weekly_weight_reminder));
+
+    if (shouldCheckWeightReminder) {
+      try {
+        const weightRes = await this.evaluateWeightReminderSchedule(now, {
+          skipRecentWeightCheck: Boolean(preflight),
+          skipExistingCheck: Boolean(preflight),
+        });
+        if (weightRes.queued) {
+          mayHaveEnqueued = true;
+        }
+      } catch (err) {
+        preflightErrors.push({
+          id: "PREFLIGHT_WEIGHT_REMINDER",
+          title: "Recordatorio semanal de peso",
           error: redactTelegramToken(
             err instanceof Error ? err.message : "Error desconocido"
           ),
@@ -2885,7 +2999,7 @@ export class TelegramNotificationService {
       if (prefix === "ack_restock" && parts[1]) {
         if (!isAdminSender) {
           await answerSafe(
-            "[ACCESO RESTRINGIDO] Accion exclusiva para administradores."
+            "Esta accion no esta disponible en este chat."
           );
           return {
             ok: true,
@@ -2930,7 +3044,7 @@ export class TelegramNotificationService {
           !isAdminSender
         ) {
           await answerSafe(
-            "[ACCESO RESTRINGIDO] Accion exclusiva para administradores."
+            "Esta accion no esta disponible en este chat."
           );
           return {
             ok: true,
@@ -2948,7 +3062,7 @@ export class TelegramNotificationService {
                  acknowledged_at = NOW(),
                  acknowledged_by_chat_id = $3
              WHERE (id = $1::uuid OR callback_action_payload = $2)
-               AND ($4::boolean OR source_type IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT'))
+               AND ($4::boolean OR source_type IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT', 'WEIGHT_REMINDER'))
                AND status != 'ACKNOWLEDGED'
              RETURNING id`,
             [sourceOrId, data, fromId, isAdminSender]
@@ -2961,7 +3075,7 @@ export class TelegramNotificationService {
                  acknowledged_at = NOW(),
                  acknowledged_by_chat_id = $2
              WHERE callback_action_payload = $1
-               AND ($3::boolean OR source_type IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT'))
+               AND ($3::boolean OR source_type IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT', 'WEIGHT_REMINDER'))
                AND status != 'ACKNOWLEDGED'
              RETURNING id`,
             [data, fromId, isAdminSender]
@@ -2985,7 +3099,7 @@ export class TelegramNotificationService {
                 `SELECT id
                  FROM notification_queue
                  WHERE (id = $1::uuid OR callback_action_payload = $2)
-                   AND source_type NOT IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT')
+                   AND source_type NOT IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT', 'WEIGHT_REMINDER')
                  LIMIT 1`,
                 [sourceOrId, data]
               )
@@ -2993,13 +3107,13 @@ export class TelegramNotificationService {
                 `SELECT id
                  FROM notification_queue
                  WHERE callback_action_payload = $1
-                   AND source_type NOT IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT')
+                   AND source_type NOT IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT', 'WEIGHT_REMINDER')
                  LIMIT 1`,
                 [data]
               );
           if (restrictedRes.rows.length > 0) {
             await answerSafe(
-              "[ACCESO RESTRINGIDO] Accion exclusiva para administradores."
+              "Esta accion no esta disponible en este chat."
             );
             return {
               ok: true,
@@ -3063,7 +3177,7 @@ export class TelegramNotificationService {
       if (!senderRec) {
         const statusHtml =
           normalizedCmd === "/start"
-            ? `<b>[ACCESO NO AUTORIZADO]</b>\nEste bot es privado. Tu ID de chat es: <code>${escapeHtml(String(chatId))}</code>.\nComparte este numero con el administrador para solicitar acceso.`
+            ? `<b>[ACCESO NO AUTORIZADO]</b>\nEste bot es privado. Tu ID de chat es: <code>${escapeHtml(String(chatId))}</code>.\nEste chat no esta autorizado. Comparte este numero con el soporte del sistema para habilitar acceso.`
             : "<b>[ACCESO RESTRINGIDO]</b> Tu cuenta no esta autorizada en este sistema.";
 
         await sendTelegramMessageSafe(botToken, chatId, statusHtml);

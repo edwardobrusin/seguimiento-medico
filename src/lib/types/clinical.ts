@@ -467,6 +467,16 @@ export interface PatientProfile {
   updated_at: string;
 }
 
+export interface PatientWeightLog {
+  id: string;
+  recorded_date_local: string;
+  weight_kg: number;
+  note: string | null;
+  recorded_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface CareProvider {
   id: string;
   name: string;
@@ -535,6 +545,7 @@ export interface CommandCenterSnapshot {
   financial_plan: FinancialPlanSnapshot;
   recent_expenses: MedicalExpense[];
   patient_profile: PatientProfile;
+  weight_logs: PatientWeightLog[];
   care_providers: CareProvider[];
   adherence_30d: MedicationAdherenceSummary[];
   recent_audit_logs: GovernanceAuditLog[];

@@ -158,46 +158,22 @@ body {
   border-radius: var(--radius);
 }
 
-/* Tooltip origin-aware sobrio */
-.clinical-tooltip-wrap {
-  position: relative;
-  display: inline-flex;
-}
-
+/* Tooltip sobrio renderizado en portal (fixed, sin recorte ni solapamiento) */
 .clinical-tooltip {
-  position: absolute;
-  bottom: calc(100% + 7px);
-  left: 50%;
-  transform: translateX(-50%) translateY(3px) scale(0.95);
-  transform-origin: bottom center;
+  position: fixed;
+  z-index: 9999;
+  pointer-events: none;
   background-color: #0F172A;
   color: #F8FAFC;
   font-size: 12px;
   font-weight: 600;
-  line-height: 1.2;
+  line-height: 1.25;
   padding: 6px 9px;
   border-radius: 5px;
   border: 1px solid #334155;
-  white-space: nowrap;
-  pointer-events: none;
-  opacity: 0;
-  z-index: 45;
-  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.16);
-  transition:
-    opacity 130ms var(--ease-out),
-    transform 130ms var(--ease-out);
-}
-
-.clinical-tooltip-wrap:focus-within .clinical-tooltip {
-  opacity: 1;
-  transform: translateX(-50%) translateY(0) scale(1);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .clinical-tooltip-wrap:hover .clinical-tooltip {
-    opacity: 1;
-    transform: translateX(-50%) translateY(0) scale(1);
-  }
+  width: max-content;
+  max-width: min(320px, calc(100vw - 16px));
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.22);
 }
 
 /* Modal y backdrop */

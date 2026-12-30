@@ -11,14 +11,26 @@ function preprocessEmptyToNull(val: unknown): unknown {
   return val;
 }
 
-function preprocessNumericInput(val: unknown): unknown {
+export function preprocessNumericInput(val: unknown): unknown {
   if (val === "" || val === null || val === undefined) {
     return null;
   }
   if (typeof val === "string") {
     const trimmed = val.trim();
     if (trimmed === "") return null;
-    const parsed = Number(trimmed);
+    let normalized = trimmed.replace(/\s+/g, "").replace(/^\$/, "");
+    if (normalized === "") return val;
+    const hasComma = normalized.includes(",");
+    const hasDot = normalized.includes(".");
+    if (hasComma && hasDot) {
+      normalized = normalized.replace(/,/g, "");
+    } else if (hasComma && !hasDot) {
+      const commaParts = normalized.split(",");
+      if (commaParts.length === 2 && /^\d{1,2}$/.test(commaParts[1])) {
+        normalized = `${commaParts[0]}.${commaParts[1]}`;
+      }
+    }
+    const parsed = Number(normalized);
     return Number.isFinite(parsed) ? parsed : val;
   }
   return val;

@@ -5,13 +5,15 @@ import {
   Activity,
   AlertCircle,
   Check,
-  Database,
+  ChevronDown,
+  ChevronUp,
   Edit3,
   FileHeart,
   History,
   KeyRound,
   Phone,
   Plus,
+  Scale,
   ShieldCheck,
   Stethoscope,
   Trash2,
@@ -21,6 +23,7 @@ import type {
   CareProvider,
   CommandCenterSnapshot,
   Medication,
+  PatientWeightLog,
 } from "@/lib/types/clinical";
 import {
   AUDIT_ACTION_TAG,
@@ -31,6 +34,7 @@ import {
   formatCurrencyMxn,
   formatDateOnlyEs,
   formatDateTimeEs,
+  getClinicalDateParts,
   parseOptionalNumberInput,
 } from "@/lib/utils";
 import { ClinicalModal } from "./ClinicalModal";
@@ -40,6 +44,7 @@ import { StatusBadge } from "./StatusBadge";
 
 interface PatientDossierViewProps {
   snapshot: CommandCenterSnapshot;
+  weightLogs: PatientWeightLog[];
   isAdmin: boolean;
   onUpdateProfile: (payload: {
     full_name: string;
@@ -82,6 +87,11 @@ interface PatientDossierViewProps {
     }
   ) => Promise<void>;
   onDeleteProvider: (providerId: string) => Promise<void>;
+  onLogWeight: (payload: {
+    weight_kg: number;
+    note?: string | null;
+  }) => Promise<void>;
+  onDeleteWeightLog: (id: string) => Promise<void>;
   onUpdateAuthUser: (
     userId: string,
     payload: {
@@ -94,23 +104,77 @@ interface PatientDossierViewProps {
   onMarkVersionReviewed: (versionId: string) => Promise<void>;
 }
 
+function parseStrictWeightInput(
+  raw: string
+): { valid: true; value: number } | { valid: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { valid: false, error: "Ingresa el peso en kilogramos." };
+  }
+  const normalized = trimmed.replace(/\s+/g, "").replace(",", ".");
+  if (!/^\d+(\.\d{1,2})?$/.test(normalized)) {
+    return {
+      valid: false,
+      error: "Ingresa un peso valido en kg (ej. 72.5 o 72,5).",
+    };
+  }
+  const value = Number(normalized);
+  if (!Number.isFinite(value) || value <= 0 || value > 500) {
+    return {
+      valid: false,
+      error: "El peso debe ser mayor a 0 y menor o igual a 500 kg.",
+    };
+  }
+  return { valid: true, value };
+}
+
+function formatWeightDelta(current: number, previous: number): string {
+  const diff = Math.round((current - previous) * 10) / 10;
+  if (Math.abs(diff) < 0.05) return "Sin cambio";
+  return `${diff > 0 ? "+" : ""}${diff.toFixed(1)} kg`;
+}
+
 export function PatientDossierView({
   snapshot,
+  weightLogs,
   isAdmin,
   onUpdateProfile,
   onCreateProvider,
   onUpdateProvider,
   onDeleteProvider,
+  onLogWeight,
+  onDeleteWeightLog,
   onUpdateAuthUser,
   onRestoreVersion,
   onMarkVersionReviewed,
 }: PatientDossierViewProps) {
   const profile = snapshot.patient_profile;
+  const todayClinicalStr = getClinicalDateParts().dateStr;
+  const latestWeightLog = weightLogs[0] ?? null;
+  const previousWeightLog = weightLogs[1] ?? null;
+  const todayWeightLog =
+    weightLogs.find(
+      (entry) => entry.recorded_date_local.slice(0, 10) === todayClinicalStr
+    ) ?? null;
 
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [confirmDeleteProviderId, setConfirmDeleteProviderId] = useState<
     string | null
   >(null);
+  const [confirmDeleteWeightId, setConfirmDeleteWeightId] = useState<
+    string | null
+  >(null);
+
+  // Evolucion de peso
+  const [weightInput, setWeightInput] = useState(
+    todayWeightLog ? String(todayWeightLog.weight_kg) : ""
+  );
+  const [weightNoteInput, setWeightNoteInput] = useState(
+    todayWeightLog?.note ?? ""
+  );
+  const [weightError, setWeightError] = useState<string | null>(null);
+  const [savingWeight, setSavingWeight] = useState(false);
+  const [weightHistoryOpen, setWeightHistoryOpen] = useState(false);
 
   // Modal Perfil (re-sincronizado al abrir)
   const [profileOpen, setProfileOpen] = useState(false);
@@ -334,6 +398,49 @@ export function PatientDossierView({
     }
   }
 
+  async function handleWeightSubmit(e: FormEvent) {
+    e.preventDefault();
+    setWeightError(null);
+    const parsed = parseStrictWeightInput(weightInput);
+    if (!parsed.valid) {
+      setWeightError(parsed.error);
+      return;
+    }
+    const cleanNote = weightNoteInput.trim();
+    if (cleanNote.length > 240) {
+      setWeightError("La nota breve no debe superar 240 caracteres.");
+      return;
+    }
+    setSavingWeight(true);
+    try {
+      await onLogWeight({
+        weight_kg: parsed.value,
+        note: cleanNote || null,
+      });
+      setWeightInput(String(parsed.value));
+      setWeightNoteInput(cleanNote);
+    } catch (err) {
+      setWeightError(
+        err instanceof Error
+          ? err.message
+          : "No se pudo guardar el registro de peso."
+      );
+    } finally {
+      setSavingWeight(false);
+    }
+  }
+
+  function handlePreloadTodayWeight() {
+    if (!todayWeightLog) return;
+    setWeightInput(String(todayWeightLog.weight_kg));
+    setWeightNoteInput(todayWeightLog.note ?? "");
+    setWeightError(null);
+    const input = document.getElementById("weight-kg-input");
+    if (input instanceof HTMLInputElement) {
+      input.focus();
+    }
+  }
+
   const allMedsById = new Map<string, Medication>();
   for (const m of [...snapshot.medications, ...snapshot.archived_medications]) {
     allMedsById.set(m.id, m);
@@ -449,6 +556,275 @@ export function PatientDossierView({
               {profile.general_notes || "Sin notas adicionales"}
             </p>
           </div>
+        </div>
+      </section>
+
+      {/* Evolucion de Peso */}
+      <section className="clinical-card p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div
+              className="w-10 h-10 rounded-[6px] bg-[#ECFEFF] border border-[#A5F3FC] flex items-center justify-center shrink-0"
+              aria-hidden="true"
+            >
+              <Scale className="w-5 h-5 text-[#0E7490]" />
+            </div>
+            <div>
+              <h3 className="text-[17px] font-bold text-[#0F172A]">
+                Evolucion de Peso
+              </h3>
+              <p className="text-[13px] text-[#475569]">
+                Registro diario unico (editable durante el mismo dia).
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-4 text-[13px]">
+            <div>
+              <span className="text-[12px] text-[#64748B] block">
+                Peso mas reciente
+              </span>
+              <strong className="font-mono text-[18px] text-[#0F172A] tabular-nums">
+                {latestWeightLog
+                  ? `${latestWeightLog.weight_kg.toFixed(1)} kg`
+                  : profile.weight_kg !== null
+                  ? `${profile.weight_kg} kg`
+                  : "--"}
+              </strong>
+            </div>
+
+            <div>
+              <span className="text-[12px] text-[#64748B] block">
+                Ultimo registro
+              </span>
+              <strong className="font-mono text-[#0F172A] tabular-nums">
+                {latestWeightLog
+                  ? formatDateOnlyEs(latestWeightLog.recorded_date_local)
+                  : "Sin registros"}
+              </strong>
+            </div>
+
+            {latestWeightLog && previousWeightLog && (
+              <div>
+                <span className="text-[12px] text-[#64748B] block">
+                  Variacion reciente
+                </span>
+                <strong className="font-mono text-[#0F172A] tabular-nums">
+                  {formatWeightDelta(
+                    latestWeightLog.weight_kg,
+                    previousWeightLog.weight_kg
+                  )}
+                </strong>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <form
+          onSubmit={handleWeightSubmit}
+          className="pt-3 border-t border-[#E2E8F0] space-y-3"
+        >
+          {weightError && (
+            <div
+              role="alert"
+              className="p-2.5 rounded-[6px] bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B] text-[13px] flex items-center gap-2"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>{weightError}</span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-[180px_1fr_auto] gap-3 items-end">
+            <div>
+              <label
+                htmlFor="weight-kg-input"
+                className="block text-[13px] font-semibold text-[#0F172A] mb-1"
+              >
+                Peso (kg)
+              </label>
+              <input
+                id="weight-kg-input"
+                type="text"
+                inputMode="decimal"
+                placeholder="Ej. 74.5"
+                value={weightInput}
+                onChange={(e) => {
+                  setWeightInput(e.target.value);
+                  if (weightError) setWeightError(null);
+                }}
+                className="clinical-input w-full border border-[#CBD5E1] px-3 font-mono text-[14px]"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="weight-note-input"
+                className="block text-[13px] font-semibold text-[#0F172A] mb-1"
+              >
+                Nota breve (opcional)
+              </label>
+              <input
+                id="weight-note-input"
+                type="text"
+                maxLength={240}
+                placeholder="Ej. En ayunas"
+                value={weightNoteInput}
+                onChange={(e) => setWeightNoteInput(e.target.value)}
+                className="clinical-input w-full border border-[#CBD5E1] px-3 text-[14px]"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {todayWeightLog && (
+                <button
+                  type="button"
+                  onClick={handlePreloadTodayWeight}
+                  className="clinical-btn px-3 border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#334155] text-[13px] font-medium whitespace-nowrap"
+                >
+                  Editar registro de hoy
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={savingWeight}
+                className="clinical-btn px-4 bg-[#0E7490] hover:bg-[#155E75] text-white text-[13px] font-semibold whitespace-nowrap disabled:opacity-60"
+              >
+                {savingWeight
+                  ? "Guardando..."
+                  : todayWeightLog
+                  ? "Actualizar peso de hoy"
+                  : "Registrar peso de hoy"}
+              </button>
+            </div>
+          </div>
+        </form>
+
+        <div className="pt-2 border-t border-[#E2E8F0] space-y-3">
+          {weightLogs.length === 0 ? (
+            <p className="text-[13px] text-[#475569]">
+              Aun no hay mediciones historicas registradas.
+            </p>
+          ) : (
+            <>
+              <button
+                type="button"
+                aria-expanded={weightHistoryOpen}
+                onClick={() => setWeightHistoryOpen((prev) => !prev)}
+                className="clinical-btn inline-flex items-center gap-1.5 px-3 border border-[#CBD5E1] bg-[#F8FAFC] hover:bg-[#F1F5F9] text-[#0F172A] text-[13px] font-semibold"
+              >
+                {weightHistoryOpen ? (
+                  <ChevronUp className="w-4 h-4" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="w-4 h-4" aria-hidden="true" />
+                )}
+                <span>
+                  {weightHistoryOpen
+                    ? "Ocultar historial"
+                    : `Ver historial (${weightLogs.length})`}
+                </span>
+              </button>
+
+              {weightHistoryOpen && (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-[13px]">
+                    <thead>
+                      <tr className="text-left text-[#475569] border-b border-[#E2E8F0]">
+                        <th className="py-2 pr-3 font-semibold">Fecha</th>
+                        <th className="py-2 px-3 font-semibold">Peso (kg)</th>
+                        <th className="py-2 px-3 font-semibold">
+                          Cambio vs previo
+                        </th>
+                        <th className="py-2 px-3 font-semibold">Nota</th>
+                        {isAdmin && (
+                          <th className="py-2 pl-3 font-semibold text-right">
+                            Accion
+                          </th>
+                        )}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {weightLogs.map((entry, idx) => {
+                        const prevEntry = weightLogs[idx + 1] ?? null;
+                        const isConfirmDel = confirmDeleteWeightId === entry.id;
+                        return (
+                          <tr
+                            key={entry.id}
+                            className="border-b border-[#F1F5F9] last:border-b-0"
+                          >
+                            <td className="py-2.5 pr-3 font-mono text-[#0F172A] tabular-nums whitespace-nowrap">
+                              {formatDateOnlyEs(entry.recorded_date_local)}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono font-bold text-[#0F172A] tabular-nums whitespace-nowrap">
+                              {entry.weight_kg.toFixed(1)} kg
+                            </td>
+                            <td className="py-2.5 px-3 font-mono text-[#334155] tabular-nums whitespace-nowrap">
+                              {prevEntry
+                                ? formatWeightDelta(
+                                    entry.weight_kg,
+                                    prevEntry.weight_kg
+                                  )
+                                : "--"}
+                            </td>
+                            <td className="py-2.5 px-3 text-[#475569]">
+                              {entry.note || "--"}
+                            </td>
+                            {isAdmin && (
+                              <td className="py-2.5 pl-3 text-right whitespace-nowrap">
+                                {isConfirmDel ? (
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={
+                                        busyKey === `del-wt:${entry.id}`
+                                      }
+                                      onClick={async () => {
+                                        setBusyKey(`del-wt:${entry.id}`);
+                                        try {
+                                          await onDeleteWeightLog(entry.id);
+                                          setConfirmDeleteWeightId(null);
+                                        } catch {
+                                          // Toast
+                                        } finally {
+                                          setBusyKey(null);
+                                        }
+                                      }}
+                                      className="clinical-btn px-2.5 bg-[#991B1B] text-white text-[12px] font-bold"
+                                    >
+                                      Confirmar
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setConfirmDeleteWeightId(null)
+                                      }
+                                      className="clinical-btn px-2 border border-[#CBD5E1] bg-white text-[#334155] text-[12px]"
+                                    >
+                                      No
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <IconActionButton
+                                    icon={Trash2}
+                                    label={`Eliminar registro de peso del ${formatDateOnlyEs(
+                                      entry.recorded_date_local
+                                    )}`}
+                                    tone="danger"
+                                    onClick={() =>
+                                      setConfirmDeleteWeightId(entry.id)
+                                    }
+                                  />
+                                )}
+                              </td>
+                            )}
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          )}
         </div>
       </section>
 
@@ -619,44 +995,6 @@ export function PatientDossierView({
       {/* SECCIONES EXCLUSIVAS DE ADMINISTRADOR (Ocultas en modo sigiloso para Paciente) */}
       {isAdmin && (
         <>
-          {/* 0. Indicador de Persistencia en Vivo */}
-          <section className="clinical-card px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-[#F8FAFC]">
-            <div className="flex flex-wrap items-center gap-2.5 text-[12px] font-mono text-[#334155]">
-              <Database
-                className="w-4 h-4 text-[#0E7490] shrink-0"
-                aria-hidden="true"
-              />
-              <span>
-                Base de datos activa:{" "}
-                <strong
-                  className={cn(
-                    (snapshot.systemDiagnostics?.dbEngine ??
-                      (snapshot.db_mode === "NEON_POOL"
-                        ? "NEON_POOL"
-                        : "PGLITE_LOCAL")) === "NEON_POOL"
-                      ? "text-[#065F46]"
-                      : "text-[#92400E]"
-                  )}
-                >
-                  {snapshot.systemDiagnostics?.dbEngine ??
-                    (snapshot.db_mode === "NEON_POOL"
-                      ? "NEON_POOL"
-                      : "PGLITE_LOCAL")}
-                </strong>
-              </span>
-              <span className="text-[#CBD5E1]">|</span>
-              <span>
-                Entorno:{" "}
-                <strong className="text-[#0F172A]">
-                  {snapshot.systemDiagnostics?.environment ?? "LOCAL"}
-                </strong>
-              </span>
-            </div>
-            <span className="text-[12px] text-[#64748B]">
-              Persistencia verificada en tiempo real (solo visible para Administrador).
-            </span>
-          </section>
-
           {/* 1. Control de Versiones y Cambios en Medicamentos */}
           <section className="clinical-card p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">

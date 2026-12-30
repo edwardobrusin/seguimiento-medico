@@ -9,11 +9,9 @@ import {
   CalendarClock,
   CheckCircle2,
   ClipboardList,
-  Database,
   FileHeart,
   LogOut,
   Pill,
-  RefreshCw,
   Send,
   Wallet,
   X,
@@ -30,7 +28,7 @@ import type {
   TaskStatus,
   UserRole,
 } from "@/lib/types/clinical";
-import { cn, formatDateTimeEs } from "@/lib/utils";
+import { cn } from "@/lib/utils";
 import { CommandCenterView } from "./CommandCenterView";
 import {
   MedicationsInventoryView,
@@ -82,7 +80,6 @@ export function ClinicalShell({
   const [activeTab, setActiveTab] = useState<TabId>("command");
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
   const refreshAbortRef = useRef<AbortController | null>(null);
   const lastSyncedAtRef = useRef<number>(Date.now());
 
@@ -98,7 +95,6 @@ export function ClinicalShell({
       refreshAbortRef.current?.abort();
       const controller = new AbortController();
       refreshAbortRef.current = controller;
-      setRefreshing(true);
       try {
         const res = await fetch(
           `/api/command-center?date=${encodeURIComponent(targetDate)}&_ts=${Date.now()}`,
@@ -135,7 +131,6 @@ export function ClinicalShell({
       } finally {
         if (refreshAbortRef.current === controller) {
           refreshAbortRef.current = null;
-          setRefreshing(false);
         }
       }
     },
@@ -420,16 +415,6 @@ export function ClinicalShell({
       });
       await refreshSnapshot();
     }, "Cambio marcado como revisado.");
-  }
-
-  async function handleGenerateTodayLogs(overrideDate?: string) {
-    return runMutation(async () => {
-      await postJson("/api/medications", {
-        action: "generate_today",
-        date_str: overrideDate ?? selectedDate,
-      });
-      await refreshSnapshot();
-    }, "Tomas diarias generadas respetando periodicidad.");
   }
 
   async function handleCreateCluster(payload: {
@@ -814,6 +799,29 @@ export function ClinicalShell({
     }, "Especialista eliminado del directorio.");
   }
 
+  async function handleLogWeight(payload: {
+    weight_kg: number;
+    note?: string | null;
+  }) {
+    return runMutation(async () => {
+      await postJson("/api/dossier", {
+        action: "log_weight",
+        ...payload,
+      });
+      await refreshSnapshot();
+    }, "Peso registrado correctamente.");
+  }
+
+  async function handleDeleteWeightLog(id: string) {
+    return runMutation(async () => {
+      await postJson("/api/dossier", {
+        action: "delete_weight_log",
+        id,
+      });
+      await refreshSnapshot();
+    }, "Registro de peso eliminado.");
+  }
+
   // Solo Administrador: Cuentas de Acceso
   async function handleUpdateAuthUser(
     userId: string,
@@ -1179,32 +1187,6 @@ export function ClinicalShell({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {isAdmin && (
-              <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[4px] border border-[#334155] bg-[#1E293B] font-mono text-[12px] text-[#E2E8F0]">
-                <Database
-                  className="w-3.5 h-3.5 text-[#22D3EE]"
-                  strokeWidth={1.75}
-                  aria-hidden="true"
-                />
-                {snapshot.db_mode === "NEON_POOL" ? "NEON" : "LOCAL"}
-              </span>
-            )}
-
-            <button
-              type="button"
-              onClick={() => refreshSnapshot()}
-              disabled={refreshing}
-              className="clinical-btn inline-flex items-center gap-1.5 px-3 bg-[#1E293B] hover:bg-[#334155] border border-[#334155] text-[#F8FAFC] text-[13px] font-medium"
-              aria-label="Sincronizar datos clinicos"
-            >
-              <RefreshCw
-                className={cn("w-4 h-4", refreshing && "animate-spin")}
-                strokeWidth={1.75}
-                aria-hidden="true"
-              />
-              <span className="hidden sm:inline">Sincronizar</span>
-            </button>
-
             <button
               type="button"
               onClick={handleLogout}
@@ -1277,7 +1259,6 @@ export function ClinicalShell({
             onUpdateObservation={handleUpdateIntakeObservation}
             onDeleteIntakeLog={handleDeleteIntakeLog}
             onRestockMedication={handleRestockMedication}
-            onGenerateTodayLogs={handleGenerateTodayLogs}
             onNavigateTab={setActiveTab}
           />
         )}
@@ -1294,7 +1275,6 @@ export function ClinicalShell({
             onDeleteMedication={handleDeleteMedication}
             onRestoreVersion={handleRestoreMedicationVersion}
             onMarkVersionReviewed={handleMarkVersionReviewed}
-            onGenerateTodayLogs={handleGenerateTodayLogs}
             onCreateCluster={handleCreateCluster}
             onUpdateCluster={handleUpdateCluster}
             onDeleteCluster={handleDeleteCluster}
@@ -1343,11 +1323,14 @@ export function ClinicalShell({
         {effectiveTab === "dossier" && (
           <PatientDossierView
             snapshot={snapshot}
+            weightLogs={snapshot.weight_logs}
             isAdmin={isAdmin}
             onUpdateProfile={handleUpdateProfile}
             onCreateProvider={handleCreateProvider}
             onUpdateProvider={handleUpdateProvider}
             onDeleteProvider={handleDeleteProvider}
+            onLogWeight={handleLogWeight}
+            onDeleteWeightLog={handleDeleteWeightLog}
             onUpdateAuthUser={handleUpdateAuthUser}
             onRestoreVersion={handleRestoreMedicationVersion}
             onMarkVersionReviewed={handleMarkVersionReviewed}
@@ -1419,17 +1402,6 @@ export function ClinicalShell({
           </button>
         </div>
       )}
-
-      <footer className="border-t border-[#E2E8F0] bg-white">
-        <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-10 py-3.5 flex flex-wrap items-center justify-between gap-2 text-[13px] text-[#475569] font-mono tabular-nums">
-          <span>
-            Ultima actualizacion: {formatDateTimeEs(snapshot.generated_at)}
-          </span>
-          <span className="text-[#64748B]">
-            {sessionUser.displayName}
-          </span>
-        </div>
-      </footer>
     </div>
   );
 }

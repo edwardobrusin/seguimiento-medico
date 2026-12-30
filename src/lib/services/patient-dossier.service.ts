@@ -1,6 +1,11 @@
 import { DomainError } from "@/lib/api-error";
 import { withTransaction } from "@/lib/db/client";
-import type { CareProvider, PatientProfile } from "@/lib/types/clinical";
+import type {
+  CareProvider,
+  PatientProfile,
+  PatientWeightLog,
+} from "@/lib/types/clinical";
+import { getClinicalDateParts } from "@/lib/utils";
 import { GovernanceAuditService } from "./governance-audit.service";
 
 export interface UpdatePatientProfileInput {
@@ -37,6 +42,14 @@ export class PatientDossierService {
     actor = "Consola Clinica Web"
   ): Promise<PatientProfile> {
     return withTransaction(async (tx) => {
+      const prevRes = await tx.query<{ weight_kg: number | null }>(
+        `SELECT weight_kg::float8 AS weight_kg
+         FROM patient_profile
+         WHERE id = 1
+         LIMIT 1`
+      );
+      const prevWeightKg = prevRes.rows[0]?.weight_kg ?? null;
+
       const res = await tx.query<PatientProfile>(
         `INSERT INTO patient_profile (
            id, full_name, birth_date, blood_type, weight_kg, height_cm,
@@ -98,6 +111,27 @@ export class PatientDossierService {
       );
 
       const profile = res.rows[0];
+      const nextWeightKg = input.weight_kg ?? null;
+      if (
+        typeof nextWeightKg === "number" &&
+        Number.isFinite(nextWeightKg) &&
+        nextWeightKg > 0 &&
+        (prevWeightKg === null || Math.abs(prevWeightKg - nextWeightKg) > 0.0001)
+      ) {
+        const todayStr = getClinicalDateParts().dateStr;
+        await tx.query(
+          `INSERT INTO patient_weight_logs (
+             recorded_date_local, weight_kg, note, recorded_by
+           ) VALUES ($1::date, $2, NULL, $3)
+           ON CONFLICT (recorded_date_local) DO UPDATE SET
+             weight_kg = EXCLUDED.weight_kg,
+             note = COALESCE(EXCLUDED.note, patient_weight_logs.note),
+             recorded_by = EXCLUDED.recorded_by,
+             updated_at = NOW()`,
+          [todayStr, nextWeightKg, actor]
+        );
+      }
+
       await GovernanceAuditService.log(
         {
           entity_type: "PATIENT_PROFILE",
@@ -110,6 +144,127 @@ export class PatientDossierService {
         tx
       );
       return profile;
+    });
+  }
+
+  static async upsertDailyWeight(input: {
+    weight_kg: number;
+    note?: string | null;
+    recorded_by: string;
+    date_str?: string;
+  }): Promise<PatientWeightLog> {
+    const rawDate = input.date_str?.trim();
+    const dateStr =
+      rawDate && /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+        ? rawDate
+        : getClinicalDateParts().dateStr;
+
+    return withTransaction(async (tx) => {
+      const res = await tx.query<PatientWeightLog>(
+        `INSERT INTO patient_weight_logs (
+           recorded_date_local, weight_kg, note, recorded_by
+         ) VALUES ($1::date, $2, $3, $4)
+         ON CONFLICT (recorded_date_local) DO UPDATE SET
+           weight_kg = EXCLUDED.weight_kg,
+           note = EXCLUDED.note,
+           recorded_by = EXCLUDED.recorded_by,
+           updated_at = NOW()
+         RETURNING
+           id,
+           recorded_date_local::text AS recorded_date_local,
+           weight_kg::float8 AS weight_kg,
+           note,
+           recorded_by,
+           created_at,
+           updated_at`,
+        [
+          dateStr,
+          input.weight_kg,
+          input.note?.trim() || null,
+          input.recorded_by.trim() || "Cuenta Personal",
+        ]
+      );
+
+      await tx.query(
+        `UPDATE patient_profile
+         SET weight_kg = (
+               SELECT weight_kg
+               FROM patient_weight_logs
+               ORDER BY recorded_date_local DESC
+               LIMIT 1
+             ),
+             updated_at = NOW()
+         WHERE id = 1`
+      );
+
+      const entry = res.rows[0];
+      await GovernanceAuditService.log(
+        {
+          entity_type: "PATIENT_WEIGHT_LOG",
+          entity_id: entry.id,
+          entity_label: `Peso ${entry.recorded_date_local}`,
+          action: "UPSERT",
+          actor: entry.recorded_by,
+          summary: `Registro de peso (${entry.recorded_date_local}): ${entry.weight_kg} kg.`,
+        },
+        tx
+      );
+      return entry;
+    });
+  }
+
+  static async deleteWeightLog(
+    id: string,
+    actor = "Consola Clinica Web"
+  ): Promise<{ deletedId: string }> {
+    return withTransaction(async (tx) => {
+      const res = await tx.query<{
+        id: string;
+        recorded_date_local: string;
+        weight_kg: number;
+      }>(
+        `DELETE FROM patient_weight_logs
+         WHERE id = $1::uuid
+         RETURNING
+           id,
+           recorded_date_local::text AS recorded_date_local,
+           weight_kg::float8 AS weight_kg`,
+        [id]
+      );
+      const deleted = res.rows[0];
+      if (!deleted) {
+        throw new DomainError("Registro de peso no encontrado.", 404);
+      }
+
+      const latestRes = await tx.query<{ weight_kg: number }>(
+        `SELECT weight_kg::float8 AS weight_kg
+         FROM patient_weight_logs
+         ORDER BY recorded_date_local DESC
+         LIMIT 1`
+      );
+      const latestWeight = latestRes.rows[0]?.weight_kg ?? null;
+      if (latestWeight !== null) {
+        await tx.query(
+          `UPDATE patient_profile
+           SET weight_kg = $1,
+               updated_at = NOW()
+           WHERE id = 1`,
+          [latestWeight]
+        );
+      }
+
+      await GovernanceAuditService.log(
+        {
+          entity_type: "PATIENT_WEIGHT_LOG",
+          entity_id: deleted.id,
+          entity_label: `Peso ${deleted.recorded_date_local}`,
+          action: "DELETE",
+          actor,
+          summary: `Registro de peso (${deleted.recorded_date_local}, ${deleted.weight_kg} kg) eliminado.`,
+        },
+        tx
+      );
+      return { deletedId: deleted.id };
     });
   }
 

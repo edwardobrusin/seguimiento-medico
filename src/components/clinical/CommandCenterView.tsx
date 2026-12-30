@@ -13,9 +13,7 @@ import {
   MessageSquarePlus,
   MessageSquareText,
   PackagePlus,
-  RefreshCw,
   RotateCcw,
-  Send,
   SkipForward,
   Trash2,
   Wallet,
@@ -68,7 +66,6 @@ interface CommandCenterViewProps {
       log_expense?: boolean;
     }
   ) => Promise<void>;
-  onGenerateTodayLogs: (dateStr?: string) => Promise<void>;
   onNavigateTab: (
     tab: "inventory" | "finances" | "events" | "topics" | "dossier"
   ) => void;
@@ -83,7 +80,6 @@ export function CommandCenterView({
   onUpdateObservation,
   onDeleteIntakeLog,
   onRestockMedication,
-  onGenerateTodayLogs,
   onNavigateTab,
 }: CommandCenterViewProps) {
   const [restockTargetId, setRestockTargetId] = useState<string | null>(null);
@@ -293,42 +289,48 @@ export function CommandCenterView({
                     handleSingleStatusChange(item.intake_log_id, "DELAYED")
                   }
                 />
-                <IconActionButton
-                  icon={SkipForward}
-                  label={`Omitir ${item.medication_name}`}
-                  tone="neutral"
-                  loading={isRowBusy}
-                  onClick={() =>
-                    handleSingleStatusChange(item.intake_log_id, "SKIPPED")
-                  }
-                />
+                {isAdmin && (
+                  <IconActionButton
+                    icon={SkipForward}
+                    label={`Omitir ${item.medication_name}`}
+                    tone="neutral"
+                    loading={isRowBusy}
+                    onClick={() =>
+                      handleSingleStatusChange(item.intake_log_id, "SKIPPED")
+                    }
+                  />
+                )}
               </>
             ) : (
-              <IconActionButton
-                icon={RotateCcw}
-                label={`Revertir ${item.medication_name} a pendiente (reembolsa stock)`}
-                tone="info"
-                loading={isRowBusy}
-                onClick={() =>
-                  handleSingleStatusChange(item.intake_log_id, "PENDING")
-                }
-              />
+              isAdmin && (
+                <IconActionButton
+                  icon={RotateCcw}
+                  label={`Revertir ${item.medication_name} a pendiente (reembolsa stock)`}
+                  tone="info"
+                  loading={isRowBusy}
+                  onClick={() =>
+                    handleSingleStatusChange(item.intake_log_id, "PENDING")
+                  }
+                />
+              )
             )}
 
-            <IconActionButton
-              icon={hasObs ? MessageSquareText : MessageSquarePlus}
-              label={
-                hasObs
-                  ? `Editar nota clinica (${item.medication_name})`
-                  : `Agregar nota clinica (${item.medication_name})`
-              }
-              tone="neutral"
-              active={isEditingObs || hasObs}
-              onClick={() => {
-                setEditingObsLogId(isEditingObs ? null : item.intake_log_id);
-                setObsText(item.observations ?? "");
-              }}
-            />
+            {isAdmin && (
+              <IconActionButton
+                icon={hasObs ? MessageSquareText : MessageSquarePlus}
+                label={
+                  hasObs
+                    ? `Editar nota clinica (${item.medication_name})`
+                    : `Agregar nota clinica (${item.medication_name})`
+                }
+                tone="neutral"
+                active={isEditingObs || hasObs}
+                onClick={() => {
+                  setEditingObsLogId(isEditingObs ? null : item.intake_log_id);
+                  setObsText(item.observations ?? "");
+                }}
+              />
+            )}
 
             {isAdmin &&
               (isConfirmDelete ? (
@@ -415,7 +417,7 @@ export function CommandCenterView({
                   : "text-[#475569]"
               )}
             >
-              Restock critico (&lt;= 7d)
+              Restock Critico
             </span>
             <AlertTriangle
               className={cn(
@@ -549,9 +551,21 @@ export function CommandCenterView({
               </h2>
               <p className="text-[14px] text-[#78350F]">
                 Pendientes:{" "}
-                {snapshot.incomplete_medications.map((m) => m.name).join(", ")}.
-                Sus tomas diarias funcionan con normalidad y podras integrarlos al
-                plan quincenal al completar estos datos.
+                {snapshot.incomplete_medications
+                  .map((m) => {
+                    const missing: string[] = [];
+                    if (m.current_stock === null) missing.push("Stock");
+                    if (m.units_per_package === null) {
+                      missing.push("Piezas/caja");
+                    }
+                    if (m.package_price === null) missing.push("Precio");
+                    return missing.length > 0
+                      ? `${m.name} (falta: ${missing.join(", ")})`
+                      : m.name;
+                  })
+                  .join(", ")}
+                . Sus tomas diarias funcionan con normalidad y podras integrarlos
+                al plan quincenal al completar estos datos.
               </p>
             </div>
           </div>
@@ -565,7 +579,7 @@ export function CommandCenterView({
         </section>
       )}
 
-      {/* Banda de Alerta de Restock Critico (<= 7 dias) */}
+      {/* Banda de Alerta de Restock Critico */}
       {snapshot.low_stock_medications.length > 0 && (
         <section
           aria-labelledby="critical-restock-heading"
@@ -583,11 +597,8 @@ export function CommandCenterView({
                   id="critical-restock-heading"
                   className="text-[16px] font-bold text-[#991B1B]"
                 >
-                  [ALERTA DE RESTOCK CRITICO] Cobertura igual o menor a 7 dias
+                  Restock Critico
                 </h2>
-                <p className="text-[14px] text-[#7F1D1D]">
-                  Medicamentos con menos de una semana de autonomia restante.
-                </p>
               </div>
             </div>
             <button
@@ -740,9 +751,6 @@ export function CommandCenterView({
               >
                 Bloques Horarios de Medicacion ({snapshot.target_date})
               </h2>
-              <p className="text-[14px] text-[#475569]">
-                Control rapido por simbolos para confirmar, posponer o anotar cada toma.
-              </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
@@ -785,40 +793,6 @@ export function CommandCenterView({
             </div>
           </div>
 
-          {/* Leyenda de simbolos accesible en movil y escritorio */}
-          <div
-            aria-label="Guia de simbolos de control de toma"
-            className="clinical-card px-3.5 py-2.5 flex flex-wrap items-center gap-x-4 gap-y-2 text-[12px] text-[#334155] bg-white"
-          >
-            <span className="font-semibold text-[#0F172A]">Simbolos:</span>
-            <span className="inline-flex items-center gap-1.5">
-              <Check className="w-3.5 h-3.5 text-[#0E7490]" strokeWidth={2} aria-hidden="true" />
-              Tomado
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <Clock3 className="w-3.5 h-3.5 text-[#92400E]" strokeWidth={2} aria-hidden="true" />
-              Posponer
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <SkipForward className="w-3.5 h-3.5 text-[#475569]" strokeWidth={2} aria-hidden="true" />
-              Omitir
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <RotateCcw className="w-3.5 h-3.5 text-[#164E63]" strokeWidth={2} aria-hidden="true" />
-              Revertir
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <MessageSquarePlus className="w-3.5 h-3.5 text-[#334155]" strokeWidth={2} aria-hidden="true" />
-              Nota
-            </span>
-            {isAdmin && (
-              <span className="inline-flex items-center gap-1.5">
-                <Trash2 className="w-3.5 h-3.5 text-[#991B1B]" strokeWidth={2} aria-hidden="true" />
-                Eliminar
-              </span>
-            )}
-          </div>
-
           {snapshot.resting_medications_today.length > 0 && (
             <div className="px-4 py-2.5 rounded-[6px] border border-[#CBD5E1] bg-[#F1F5F9] text-[13px] text-[#334155] flex flex-wrap items-center gap-2">
               <span className="font-bold text-[#0F172A]">
@@ -836,40 +810,17 @@ export function CommandCenterView({
 
           {snapshot.today_clusters.length === 0 &&
           snapshot.unclustered_today_intakes.length === 0 ? (
-            <div className="clinical-card p-6 text-center space-y-3 text-[#475569]">
-              <p>No hay tomas registradas para {snapshot.target_date}.</p>
-              <button
-                type="button"
-                disabled={busyKey === "gen-today-cmd"}
-                onClick={async () => {
-                  setBusyKey("gen-today-cmd");
-                  try {
-                    await onGenerateTodayLogs(snapshot.target_date);
-                  } catch {
-                    // Toast global muestra el error
-                  } finally {
-                    setBusyKey(null);
-                  }
-                }}
-                className="clinical-btn inline-flex items-center gap-2 px-4 bg-[#0E7490] hover:bg-[#155E75] text-white text-[14px] font-bold"
-              >
-                <RefreshCw
-                  className={cn(
-                    "w-4 h-4",
-                    busyKey === "gen-today-cmd" && "animate-spin"
-                  )}
-                  strokeWidth={1.85}
-                  aria-hidden="true"
-                />
-                Generar tomas para {snapshot.target_date}
-              </button>
+            <div className="clinical-card p-6 text-center text-[#475569]">
+              <p className="text-[14px]">
+                No hay tomas programadas para {snapshot.target_date}.
+              </p>
             </div>
           ) : (
             <div className="space-y-4">
               {snapshot.today_clusters.map((block) => {
                 const isTaken = block.block_status === "TAKEN";
                 const isConfirming = busyKey === `cluster:${block.cluster_id}`;
-                const tg = isAdmin ? block.telegram_notification : null;
+                const hasPending = block.items.some((i) => i.status === "PENDING");
 
                 return (
                   <article
@@ -926,21 +877,20 @@ export function CommandCenterView({
                         />
                       </div>
 
-                      {isAdmin && tg && (
-                        <div className="flex items-center gap-2">
-                          <span className="inline-flex items-center gap-1.5 font-mono text-[13px] text-[#334155]">
-                            <Send
-                              className="w-3.5 h-3.5 text-[#0E7490]"
-                              strokeWidth={1.75}
-                              aria-hidden="true"
-                            />
-                            {tg.status === "ACKNOWLEDGED"
-                              ? "[TELEGRAM CONFIRMADO]"
-                              : tg.status === "SENT"
-                              ? "[TELEGRAM ENVIADO]"
-                              : "[TELEGRAM EN COLA]"}
-                          </span>
-                        </div>
+                      {hasPending && (
+                        <button
+                          type="button"
+                          disabled={isConfirming}
+                          onClick={() => handleClusterConfirm(block)}
+                          className="clinical-btn inline-flex items-center gap-1.5 px-3.5 bg-[#0E7490] hover:bg-[#155E75] text-white text-[13px] font-bold shrink-0"
+                        >
+                          <CheckCircle2
+                            className="w-4 h-4"
+                            strokeWidth={2}
+                            aria-hidden="true"
+                          />
+                          {isConfirming ? "Confirmando..." : "Confirmar bloque"}
+                        </button>
                       )}
                     </header>
 
@@ -963,35 +913,14 @@ export function CommandCenterView({
                       </table>
                     </div>
 
-                    <footer className="px-4 py-3 bg-[#F8FAFC] border-t border-[#E2E8F0] flex flex-wrap items-center justify-between gap-3">
-                      <div className="text-[13px] font-mono text-[#475569] tabular-nums">
-                        {isTaken && block.items[0]?.taken_at
-                          ? `Confirmado: ${formatDateTimeEs(
-                              block.items[0].taken_at
-                            )} | Registro: ${
-                              block.items[0].recorded_by ?? "Sistema"
-                            }`
-                          : "Al confirmar se descuenta inventario atomicamente (si el stock esta capturado)."}
-                      </div>
-
-                      {block.items.some((i) => i.status === "PENDING") && (
-                        <button
-                          type="button"
-                          disabled={isConfirming}
-                          onClick={() => handleClusterConfirm(block)}
-                          className="clinical-btn inline-flex items-center gap-2 px-4 bg-[#0E7490] hover:bg-[#155E75] text-white text-[15px] font-bold"
-                        >
-                          <CheckCircle2
-                            className="w-4 h-4"
-                            strokeWidth={1.75}
-                            aria-hidden="true"
-                          />
-                          {isConfirming
-                            ? "Registrando..."
-                            : "Confirmar Bloque Tomado"}
-                        </button>
-                      )}
-                    </footer>
+                    {isTaken && block.items[0]?.taken_at && (
+                      <footer className="px-4 py-2 bg-[#ECFDF5]/60 border-t border-[#A7F3D0] text-[12px] font-mono text-[#065F46] tabular-nums">
+                        Confirmado: {formatDateTimeEs(block.items[0].taken_at)}
+                        {block.items[0].recorded_by
+                          ? ` | Registro: ${block.items[0].recorded_by}`
+                          : ""}
+                      </footer>
+                    )}
                   </article>
                 );
               })}

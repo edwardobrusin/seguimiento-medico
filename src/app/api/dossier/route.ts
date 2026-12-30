@@ -8,6 +8,7 @@ import {
   optionalNullableDateStr,
   optionalNullableNumber,
   optionalNullableString,
+  preprocessNumericInput,
 } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
@@ -56,6 +57,18 @@ const dossierActionSchema = z.discriminatedUnion("action", [
     action: z.literal("delete_provider"),
     provider_id: z.string().uuid(),
   }),
+  z.object({
+    action: z.literal("log_weight"),
+    weight_kg: z.preprocess(
+      preprocessNumericInput,
+      z.number().positive().max(500)
+    ),
+    note: optionalNullableString(240),
+  }),
+  z.object({
+    action: z.literal("delete_weight_log"),
+    id: z.string().uuid(),
+  }),
 ]);
 
 export async function POST(req: Request) {
@@ -64,10 +77,16 @@ export async function POST(req: Request) {
     const raw = await req.json();
     const body = dossierActionSchema.parse(raw);
 
-    if (body.action === "delete_provider" && session.role !== "ADMIN") {
+    if (
+      (body.action === "delete_provider" ||
+        body.action === "delete_weight_log") &&
+      session.role !== "ADMIN"
+    ) {
       throw new AuthError(
         403,
-        "No cuentas con autorizacion para eliminar especialistas o proveedores."
+        body.action === "delete_weight_log"
+          ? "No cuentas con autorizacion para eliminar registros de peso."
+          : "No cuentas con autorizacion para eliminar especialistas o proveedores."
       );
     }
     if (
@@ -116,6 +135,31 @@ export async function POST(req: Request) {
       safeRevalidateHome();
       return NextResponse.json(
         { ok: true, provider },
+        { headers: NO_STORE_HEADERS }
+      );
+    }
+
+    if (body.action === "log_weight") {
+      const weight_log = await PatientDossierService.upsertDailyWeight({
+        weight_kg: body.weight_kg,
+        note: body.note ?? null,
+        recorded_by: actor,
+      });
+      safeRevalidateHome();
+      return NextResponse.json(
+        { ok: true, weight_log },
+        { headers: NO_STORE_HEADERS }
+      );
+    }
+
+    if (body.action === "delete_weight_log") {
+      const result = await PatientDossierService.deleteWeightLog(
+        body.id,
+        actor
+      );
+      safeRevalidateHome();
+      return NextResponse.json(
+        { ok: true, ...result },
         { headers: NO_STORE_HEADERS }
       );
     }

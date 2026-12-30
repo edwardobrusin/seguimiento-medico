@@ -566,7 +566,7 @@ export async function seedClinicalDatabaseIfEmpty(
       id, full_name, chronic_conditions, general_notes
     ) VALUES (
       1,
-      'Papa (Paciente Titular)',
+      'Expediente Personal',
       'Seguimiento reumatologico, psiquiatrico y control de hipertension arterial.',
       'Ficha clinica lista para completar alergias, tipo de sangre, poliza y contacto de emergencia.'
     ) ON CONFLICT (id) DO NOTHING`
@@ -595,7 +595,7 @@ export async function seedClinicalDatabaseIfEmpty(
         receive_med_reminders, receive_restock_alerts, receive_event_reminders, receive_topic_reminders,
         receive_missed_block_alerts, receive_weekly_report, receive_change_alerts, is_active
       ) VALUES
-      ('Paciente (Titular)', 'PATIENT', '100100001', TRUE, FALSE, TRUE, FALSE, FALSE, FALSE, FALSE, TRUE),
+      ('Cuenta Personal', 'PATIENT', '100100001', TRUE, FALSE, TRUE, FALSE, FALSE, FALSE, FALSE, TRUE),
       ('Cuidador Principal (Admin)', 'ADMIN', '100100002', FALSE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE),
       ('Familiar Responsable (Admin)', 'ADMIN', '100100003', FALSE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE)`
     );

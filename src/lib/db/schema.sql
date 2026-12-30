@@ -399,7 +399,7 @@ CREATE TABLE IF NOT EXISTS medical_expenses (
 -- 12. Perfil Clinico del Paciente (Singleton)
 CREATE TABLE IF NOT EXISTS patient_profile (
     id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-    full_name VARCHAR(150) NOT NULL DEFAULT 'Paciente (Papa)',
+    full_name VARCHAR(150) NOT NULL DEFAULT 'Expediente Personal',
     birth_date DATE,
     blood_type VARCHAR(10),
     weight_kg NUMERIC(5, 2),
@@ -412,6 +412,17 @@ CREATE TABLE IF NOT EXISTS patient_profile (
     emergency_contact_phone VARCHAR(60),
     emergency_contact_relation VARCHAR(80),
     general_notes TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 12b. Historico Diario de Peso del Paciente
+CREATE TABLE IF NOT EXISTS patient_weight_logs (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    recorded_date_local DATE NOT NULL UNIQUE,
+    weight_kg NUMERIC(5, 2) NOT NULL CHECK (weight_kg > 0 AND weight_kg <= 500),
+    note TEXT,
+    recorded_by VARCHAR(120) NOT NULL DEFAULT 'Cuenta Personal',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -500,6 +511,11 @@ INSERT INTO alert_monitoring_settings (id)
 VALUES (1)
 ON CONFLICT (id) DO NOTHING;
 
+-- Migraciones idempotentes de etiquetas por defecto neutras (solo literales legacy exactos)
+UPDATE patient_profile SET full_name = 'Expediente Personal' WHERE full_name IN ('Paciente (Papa)', 'Papa (Paciente Titular)');
+UPDATE auth_users SET display_name = 'Cuenta Personal' WHERE role = 'PATIENT' AND display_name IN ('Paciente (Papa)', 'Papa (Paciente Titular)', 'Paciente Titular');
+UPDATE auth_users SET display_name = 'Gestion' WHERE role = 'ADMIN' AND display_name = 'Administrador Familiar';
+
 -- Indices Parciales de Alta Velocidad para Neon y PGlite
 CREATE INDEX IF NOT EXISTS idx_meds_low_stock ON medications (days_of_supply_remaining) WHERE is_active = TRUE AND days_of_supply_remaining IS NOT NULL AND days_of_supply_remaining <= 7;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_intake_logs_unique_schedule_day ON intake_logs (medication_id, schedule_id, scheduled_date_local) WHERE schedule_id IS NOT NULL;
@@ -525,3 +541,4 @@ CREATE INDEX IF NOT EXISTS idx_audit_entity_action ON governance_audit_logs (ent
 CREATE INDEX IF NOT EXISTS idx_expenses_date_created ON medical_expenses (expense_date DESC, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_topic_annotations_topic ON topic_annotations (topic_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_events_active_med ON clinical_events (medication_id) WHERE is_completed = FALSE AND medication_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_patient_weight_logs_date_desc ON patient_weight_logs (recorded_date_local DESC);

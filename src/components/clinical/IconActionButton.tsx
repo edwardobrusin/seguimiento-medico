@@ -1,5 +1,14 @@
 "use client";
 
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { createPortal } from "react-dom";
 import { Loader2, type LucideIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -38,6 +47,15 @@ const TONE_CLASSES: Record<IconActionTone, string> = {
     "bg-white border-[#FECACA] text-[#991B1B] hover:bg-[#FEF2F2] hover:border-[#F87171]",
 };
 
+const TOOLTIP_GAP = 8;
+const VIEWPORT_MARGIN = 8;
+
+interface TooltipCoords {
+  top: number;
+  left: number;
+  placement: "top" | "bottom";
+}
+
 export function IconActionButton({
   icon: Icon,
   label,
@@ -51,13 +69,86 @@ export function IconActionButton({
   type = "button",
   className,
 }: IconActionButtonProps) {
+  const tooltipId = useId();
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const tooltipRef = useRef<HTMLSpanElement>(null);
+  const [open, setOpen] = useState(false);
+  const [coords, setCoords] = useState<TooltipCoords | null>(null);
+
+  const hideTooltip = useCallback(() => {
+    setOpen(false);
+    setCoords(null);
+  }, []);
+
+  const showTooltip = useCallback(() => {
+    if (disabled || loading || !buttonRef.current) return;
+    const rect = buttonRef.current.getBoundingClientRect();
+    const initialTop = rect.top - TOOLTIP_GAP;
+    const initialLeft = Math.max(
+      VIEWPORT_MARGIN,
+      Math.min(window.innerWidth - VIEWPORT_MARGIN, rect.left + rect.width / 2)
+    );
+    setCoords({ top: initialTop, left: initialLeft, placement: "top" });
+    setOpen(true);
+  }, [disabled, loading]);
+
+  useLayoutEffect(() => {
+    if (!open || !buttonRef.current || !tooltipRef.current) return;
+    const btnRect = buttonRef.current.getBoundingClientRect();
+    const ttRect = tooltipRef.current.getBoundingClientRect();
+
+    const fitsAbove = btnRect.top - TOOLTIP_GAP - ttRect.height >= VIEWPORT_MARGIN;
+    const placement: "top" | "bottom" = fitsAbove ? "top" : "bottom";
+    const top = fitsAbove
+      ? btnRect.top - TOOLTIP_GAP - ttRect.height
+      : btnRect.bottom + TOOLTIP_GAP;
+
+    const idealLeft = btnRect.left + btnRect.width / 2 - ttRect.width / 2;
+    const maxLeft = Math.max(
+      VIEWPORT_MARGIN,
+      window.innerWidth - ttRect.width - VIEWPORT_MARGIN
+    );
+    const left = Math.max(VIEWPORT_MARGIN, Math.min(maxLeft, idealLeft));
+
+    setCoords({ top, left, placement });
+  }, [open, label]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleDismiss = () => hideTooltip();
+    window.addEventListener("scroll", handleDismiss, {
+      capture: true,
+      passive: true,
+    });
+    window.addEventListener("resize", handleDismiss, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", handleDismiss, true);
+      window.removeEventListener("resize", handleDismiss);
+    };
+  }, [open, hideTooltip]);
+
+  useEffect(() => {
+    if (disabled || loading) {
+      hideTooltip();
+    }
+  }, [disabled, loading, hideTooltip]);
+
   return (
-    <span className="clinical-tooltip-wrap">
+    <>
       <button
+        ref={buttonRef}
         type={type}
-        onClick={onClick}
+        onClick={() => {
+          hideTooltip();
+          onClick?.();
+        }}
+        onMouseEnter={showTooltip}
+        onMouseLeave={hideTooltip}
+        onFocus={showTooltip}
+        onBlur={hideTooltip}
         disabled={disabled || loading}
         aria-label={label}
+        aria-describedby={open ? tooltipId : undefined}
         aria-pressed={active || undefined}
         className={cn(
           "clinical-icon-btn border font-medium select-none",
@@ -92,9 +183,25 @@ export function IconActionButton({
           />
         )}
       </button>
-      <span role="tooltip" className="clinical-tooltip">
-        {label}
-      </span>
-    </span>
+      {open &&
+        coords &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <span
+            ref={tooltipRef}
+            id={tooltipId}
+            role="tooltip"
+            data-placement={coords.placement}
+            className="clinical-tooltip"
+            style={{
+              top: `${coords.top}px`,
+              left: `${coords.left}px`,
+            }}
+          >
+            {label}
+          </span>,
+          document.body
+        )}
+    </>
   );
 }

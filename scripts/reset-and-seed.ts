@@ -48,6 +48,7 @@ async function resetAndSeed() {
     "medications",
     "intake_clusters",
     "financial_settings",
+    "patient_weight_logs",
     "patient_profile",
     "care_providers",
     "alert_monitoring_settings",

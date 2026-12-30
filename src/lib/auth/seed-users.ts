@@ -24,7 +24,7 @@ export async function ensureDefaultAuthUsers(db: DbExecutor): Promise<void> {
     const adminPass = envAdminPass || "AdminClinico2026!";
     await db.query(
       `INSERT INTO auth_users (username, display_name, role, password_hash, session_version, is_active)
-       VALUES ($1, 'Administrador Familiar', 'ADMIN', $2, 1, TRUE)
+       VALUES ($1, 'Gestion', 'ADMIN', $2, 1, TRUE)
        ON CONFLICT (username) DO NOTHING`,
       [adminUser, await hashPassword(adminPass)]
     );
@@ -46,7 +46,7 @@ export async function ensureDefaultAuthUsers(db: DbExecutor): Promise<void> {
     const patientPass = envPatientPass || "Salud2026";
     await db.query(
       `INSERT INTO auth_users (username, display_name, role, password_hash, session_version, is_active)
-       VALUES ($1, 'Paciente (Papa)', 'PATIENT', $2, 1, TRUE)
+       VALUES ($1, 'Cuenta Personal', 'PATIENT', $2, 1, TRUE)
        ON CONFLICT (username) DO NOTHING`,
       [patientUser, await hashPassword(patientPass)]
     );

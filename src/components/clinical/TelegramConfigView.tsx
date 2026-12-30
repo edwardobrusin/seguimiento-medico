@@ -6,7 +6,6 @@ import {
   BellRing,
   Check,
   Clock,
-  Database,
   Edit3,
   FileBarChart2,
   Globe,
@@ -272,13 +271,6 @@ export function TelegramConfigView({
     errors: Array<{ id: string; title: string; error: string }>;
   } | null>(null);
 
-  const diag = snapshot.systemDiagnostics ?? {
-    dbEngine:
-      snapshot.db_mode === "NEON_POOL" ? "NEON_POOL" : "PGLITE_LOCAL",
-    environment: "LOCAL" as const,
-    webhookConfigured: snapshot.telegram_configured,
-  };
-
   const mon = snapshot.alert_monitoring_settings ?? {
     id: 1,
     timezone: "America/Mexico_City",
@@ -500,36 +492,6 @@ export function TelegramConfigView({
               onClick={openCreateRecipient}
             />
           </div>
-        </div>
-
-        {/* Diagnostico de Base de Datos y Entorno (Solo Admin) */}
-        <div className="flex flex-wrap items-center gap-2.5 px-3 py-2 rounded-[6px] bg-[#F8FAFC] border border-[#E2E8F0] text-[12px] font-mono text-[#334155]">
-          <Database className="w-3.5 h-3.5 text-[#0E7490] shrink-0" aria-hidden="true" />
-          <span>
-            Base de datos activa:{" "}
-            <strong
-              className={cn(
-                diag.dbEngine === "NEON_POOL" ? "text-[#065F46]" : "text-[#92400E]"
-              )}
-            >
-              {diag.dbEngine}
-            </strong>
-          </span>
-          <span className="text-[#CBD5E1]">|</span>
-          <span>
-            Entorno: <strong className="text-[#0F172A]">{diag.environment}</strong>
-          </span>
-          <span className="text-[#CBD5E1]">|</span>
-          <span>
-            Secretos Webhook:{" "}
-            <strong
-              className={cn(
-                diag.webhookConfigured ? "text-[#065F46]" : "text-[#92400E]"
-              )}
-            >
-              {diag.webhookConfigured ? "COMPLETOS" : "INCOMPLETOS"}
-            </strong>
-          </span>
         </div>
 
         {/* Registro y Verificacion de Webhook Vercel */}

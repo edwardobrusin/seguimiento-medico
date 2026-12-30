@@ -15,7 +15,12 @@ import {
   getClinicalDateParts,
   getDaysUntil,
 } from "../src/lib/utils";
-import { optionalNullableNumber, optionalNullableString } from "../src/lib/validation";
+import {
+  optionalNullableNumber,
+  optionalNullableString,
+  preprocessNumericInput,
+} from "../src/lib/validation";
+import { assertIntakeActionPermission } from "../src/lib/auth/intake-permissions";
 import { POST as medicationsPost } from "../src/app/api/medications/route";
 import { POST as topicsPost } from "../src/app/api/topics/route";
 import { GovernanceAuditService } from "../src/lib/services/governance-audit.service";
@@ -33,7 +38,7 @@ import { FinancialPlannerService } from "../src/lib/services/financial-planner.s
 import { FollowUpTopicsService } from "../src/lib/services/follow-up-topics.service";
 import { MedicationVersionService } from "../src/lib/services/medication-version.service";
 import { PatientDossierService } from "../src/lib/services/patient-dossier.service";
-import { TelegramNotificationService } from "../src/lib/services/telegram-notification.service";
+import { TelegramNotificationService, recipientMatchesSourceType } from "../src/lib/services/telegram-notification.service";
 import type { Medication } from "../src/lib/types/clinical";
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -61,6 +66,7 @@ async function runVerification() {
          medications,
          intake_clusters,
          financial_settings,
+         patient_weight_logs,
          patient_profile,
          care_providers,
          alert_monitoring_settings,
@@ -305,7 +311,7 @@ async function runVerification() {
       clinical_notes: "Cambio temporal hecho por paciente",
       ideal_times: ["08:00:00"],
     },
-    { role: "PATIENT", actor: "Paciente (Papa)" }
+    { role: "PATIENT", actor: "Cuenta Personal" }
   );
   assert(
     Number(updatedByPatient.dose_amount) === 2,
@@ -2339,6 +2345,12 @@ async function runVerification() {
      WHERE trigger_at <= NOW() AND status = 'QUEUED'`
   );
   // Marcar tambien alertas atrasadas potenciales de hoy como ya creadas para evaluar modo 100% ocioso
+  await PatientDossierService.upsertDailyWeight({
+    weight_kg: 72.0,
+    note: "Control T19b",
+    recorded_by: "T19 Verifier",
+    date_str: todayT19,
+  });
   const prevMonitoringT19 =
     await TelegramNotificationService.getMonitoringSettings();
   await TelegramNotificationService.updateMonitoringSettings(
@@ -2462,9 +2474,303 @@ async function runVerification() {
     "  OK: Proteccion snooze, fast-path cron, dispatchDueQueueOnly y paridad de snapshot verificados."
   );
 
+  // T20: Validacion numerica robusta, RBAC de tomas y sigilo en snapshot PATIENT
+  console.log(
+    "\n[T20] Verificando preprocessNumericInput, RBAC de confirmacion de tomas y sigilo..."
+  );
+
+  // 20a. preprocessNumericInput
+  assert(
+    preprocessNumericInput("$1,250.50") === 1250.5,
+    'preprocessNumericInput debe parsear "$1,250.50" a 1250.5'
+  );
+  assert(
+    preprocessNumericInput("250,50") === 250.5,
+    'preprocessNumericInput debe parsear "250,50" a 250.5'
+  );
+  assert(
+    preprocessNumericInput("  $ 1,000.25 ") === 1000.25,
+    'preprocessNumericInput debe parsear "  $ 1,000.25 " a 1000.25'
+  );
+  assert(
+    preprocessNumericInput("") === null &&
+      preprocessNumericInput("   ") === null &&
+      preprocessNumericInput(null) === null &&
+      preprocessNumericInput(undefined) === null,
+    "preprocessNumericInput debe convertir vacios/null/undefined a null"
+  );
+  assert(
+    preprocessNumericInput("abc") === "abc",
+    'preprocessNumericInput debe devolver "abc" original (no null)'
+  );
+  assert(
+    preprocessNumericInput("$") === "$",
+    'preprocessNumericInput debe devolver "$" original (no 0 ni null)'
+  );
+  const t20NumSchema = optionalNullableNumber(z.number().min(0));
+  assert(
+    t20NumSchema.parse("$1,250.50") === 1250.5 &&
+      t20NumSchema.parse("250,50") === 250.5 &&
+      !t20NumSchema.safeParse("abc").success,
+    'optionalNullableNumber debe aceptar "$1,250.50" y "250,50" y rechazar "abc"'
+  );
+
+  // 20b. RBAC de /api/intakes/confirm
+  const dummyUuid = "00000000-0000-0000-0000-000000000001";
+  assertIntakeActionPermission("PATIENT", {
+    action: "confirm_single",
+    intake_log_id: dummyUuid,
+    status: "TAKEN",
+  });
+  assertIntakeActionPermission("PATIENT", {
+    action: "confirm_single",
+    intake_log_id: dummyUuid,
+    status: "DELAYED",
+  });
+  assertIntakeActionPermission("PATIENT", {
+    action: "confirm_cluster",
+    cluster_id: dummyUuid,
+    date_str: todayT19,
+  });
+  assertIntakeActionPermission("PATIENT", {
+    action: "restock",
+    medication_id: dummyUuid,
+    quantity: 30,
+  });
+  for (const blocked of [
+    {
+      name: "confirm_single SKIPPED",
+      body: {
+        action: "confirm_single" as const,
+        intake_log_id: dummyUuid,
+        status: "SKIPPED" as const,
+      },
+    },
+    {
+      name: "confirm_single PENDING",
+      body: {
+        action: "confirm_single" as const,
+        intake_log_id: dummyUuid,
+        status: "PENDING" as const,
+      },
+    },
+    {
+      name: "update_observation",
+      body: {
+        action: "update_observation" as const,
+        intake_log_id: dummyUuid,
+        observations: "Nota admin",
+      },
+    },
+    {
+      name: "delete_log",
+      body: {
+        action: "delete_log" as const,
+        intake_log_id: dummyUuid,
+      },
+    },
+  ]) {
+    let blockedAsExpected = false;
+    try {
+      assertIntakeActionPermission("PATIENT", blocked.body);
+    } catch (err) {
+      const formatted = formatApiError(err, "fallback");
+      blockedAsExpected = formatted.status === 403;
+    }
+    assert(
+      blockedAsExpected,
+      `PATIENT debe recibir 403 al intentar ${blocked.name}`
+    );
+  }
+  assertIntakeActionPermission("ADMIN", {
+    action: "confirm_single",
+    intake_log_id: dummyUuid,
+    status: "SKIPPED",
+  });
+  assertIntakeActionPermission("ADMIN", {
+    action: "update_observation",
+    intake_log_id: dummyUuid,
+    observations: "Nota admin",
+  });
+
+  // 20c. Sigilo en snapshot PATIENT
+  const t20PatientSnap = await getCommandCenterSnapshot(todayT19, "PATIENT");
+  const t20PatientJson = JSON.stringify(t20PatientSnap);
+  for (const forbidden of [
+    "Paciente (Papa)",
+    "Papa (Paciente Titular)",
+    "Administrador Familiar",
+  ]) {
+    assert(
+      !t20PatientJson.includes(forbidden),
+      `El snapshot PATIENT no debe contener "${forbidden}"`
+    );
+  }
+  console.log(
+    "  OK: preprocessNumericInput, RBAC de tomas y sigilo de snapshot PATIENT verificados."
+  );
+
+  // T21: Evolucion de peso historico y recordatorio semanal en Telegram
+  console.log(
+    "\n[T21] Verificando historico diario de peso y recordatorio semanal en Telegram..."
+  );
+
+  await query(`DELETE FROM patient_weight_logs`);
+  await query(`DELETE FROM notification_queue WHERE source_type = 'WEIGHT_REMINDER'`);
+
+  const todayT21 = getClinicalDateParts("America/Mexico_City").dateStr;
+  const eightDaysAgoDate = new Date(`${todayT21}T12:00:00Z`);
+  eightDaysAgoDate.setUTCDate(eightDaysAgoDate.getUTCDate() - 8);
+  const eightDaysAgoStr = eightDaysAgoDate.toISOString().slice(0, 10);
+
+  // 21.1 Insertar registro antiguo y registro del dia; validar sincronizacion de patient_profile.weight_kg
+  const oldWeightEntry = await PatientDossierService.upsertDailyWeight({
+    weight_kg: 78.4,
+    note: "Control previo",
+    recorded_by: "Administrador Clinico",
+    date_str: eightDaysAgoStr,
+  });
+  const todayWeight1 = await PatientDossierService.upsertDailyWeight({
+    weight_kg: 77.2,
+    note: "Primera medicion",
+    recorded_by: "Cuenta Personal",
+    date_str: todayT21,
+  });
+  const profileAfter1 = await query<{ weight_kg: number | null }>(
+    `SELECT weight_kg::float8 AS weight_kg FROM patient_profile WHERE id = 1`
+  );
+  assert(
+    Math.abs((profileAfter1.rows[0]?.weight_kg ?? 0) - 77.2) < 0.001,
+    `T21.1: patient_profile.weight_kg debe sincronizarse a 77.2, obtuvo ${profileAfter1.rows[0]?.weight_kg}`
+  );
+
+  // 21.2 Segundo upsert el mismo dia sobrescribe misma fila y actualiza perfil
+  const todayWeight2 = await PatientDossierService.upsertDailyWeight({
+    weight_kg: 76.9,
+    note: "Medicion corregida",
+    recorded_by: "Administrador Clinico",
+    date_str: todayT21,
+  });
+  const sameDayCountRes = await query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count
+     FROM patient_weight_logs
+     WHERE recorded_date_local = $1::date`,
+    [todayT21]
+  );
+  const profileAfter2 = await query<{ weight_kg: number | null }>(
+    `SELECT weight_kg::float8 AS weight_kg FROM patient_profile WHERE id = 1`
+  );
+  assert(
+    todayWeight2.id === todayWeight1.id &&
+      Number(sameDayCountRes.rows[0]?.count ?? 0) === 1 &&
+      Math.abs(todayWeight2.weight_kg - 76.9) < 0.001 &&
+      Math.abs((profileAfter2.rows[0]?.weight_kg ?? 0) - 76.9) < 0.001,
+    "T21.2: Upsert el mismo dia debe mantener 1 sola fila y actualizar patient_profile.weight_kg"
+  );
+
+  // 21.3 Snapshot devuelve weight_logs descendentes y sanitiza recorded_by para PATIENT
+  const t21PatientSnap = await getCommandCenterSnapshot(todayT21, "PATIENT");
+  assert(
+    t21PatientSnap.weight_logs.length === 2 &&
+      t21PatientSnap.weight_logs[0].recorded_date_local === todayT21 &&
+      t21PatientSnap.weight_logs[1].recorded_date_local === eightDaysAgoStr,
+    "T21.3: weight_logs debe venir ordenado por recorded_date_local DESC"
+  );
+  assert(
+    t21PatientSnap.weight_logs[0].recorded_by === "Equipo de cuidado" &&
+      !/admin/i.test(t21PatientSnap.weight_logs[0].recorded_by),
+    `T21.3: recorded_by debe sanitizarse para PATIENT, obtuvo "${t21PatientSnap.weight_logs[0].recorded_by}"`
+  );
+
+  // 21.4 recipientMatchesSourceType enruta WEIGHT_REMINDER solo a PATIENT
+  const baseRecipient = {
+    id: "00000000-0000-0000-0000-000000000010",
+    full_name: "Test",
+    telegram_chat_id: "123456",
+    receive_med_reminders: true,
+    receive_restock_alerts: true,
+    receive_event_reminders: true,
+    receive_topic_reminders: true,
+    receive_missed_block_alerts: true,
+    receive_weekly_report: true,
+    receive_change_alerts: true,
+    is_active: true,
+    created_at: new Date().toISOString(),
+  };
+  assert(
+    recipientMatchesSourceType(
+      { ...baseRecipient, role: "PATIENT", receive_med_reminders: true },
+      "WEIGHT_REMINDER"
+    ) === true &&
+      recipientMatchesSourceType(
+        { ...baseRecipient, role: "PATIENT", receive_med_reminders: false },
+        "WEIGHT_REMINDER"
+      ) === false &&
+      recipientMatchesSourceType(
+        { ...baseRecipient, role: "ADMIN", receive_med_reminders: true },
+        "WEIGHT_REMINDER"
+      ) === false,
+    "T21.4: WEIGHT_REMINDER debe enviarse exclusivamente a PATIENT con receive_med_reminders=true y nunca a ADMIN"
+  );
+
+  // 21.5 Con registro reciente (today), el cron NO encola WEIGHT_REMINDER
+  await query(`DELETE FROM notification_queue WHERE source_type = 'WEIGHT_REMINDER'`);
+  await TelegramNotificationService.dispatchQueuedNotifications();
+  const reminderWithRecentRes = await query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count
+     FROM notification_queue
+     WHERE source_type = 'WEIGHT_REMINDER'`
+  );
+  assert(
+    Number(reminderWithRecentRes.rows[0]?.count ?? 0) === 0,
+    "T21.5: Con registro de peso hoy, NO debe encolarse WEIGHT_REMINDER"
+  );
+
+  // 21.6 Eliminar registro de hoy -> queda solo hace 8 dias -> encola 1 WEIGHT_REMINDER idempotente
+  await PatientDossierService.deleteWeightLog(todayWeight2.id, "Administrador Clinico");
+  const profileAfterDeleteToday = await query<{ weight_kg: number | null }>(
+    `SELECT weight_kg::float8 AS weight_kg FROM patient_profile WHERE id = 1`
+  );
+  assert(
+    Math.abs((profileAfterDeleteToday.rows[0]?.weight_kg ?? 0) - 78.4) < 0.001,
+    `T21.7: Tras eliminar peso de hoy, patient_profile.weight_kg debe volver al registro mas reciente (78.4), obtuvo ${profileAfterDeleteToday.rows[0]?.weight_kg}`
+  );
+
+  const middayNow = new Date(`${todayT21}T19:00:00Z`); // 13:00 America/Mexico_City
+  const wr1 = await TelegramNotificationService.evaluateWeightReminderSchedule(middayNow);
+  const wr2 = await TelegramNotificationService.evaluateWeightReminderSchedule(middayNow);
+  const reminderAfterOldRes = await query<{ count: string; message: string }>(
+    `SELECT COUNT(*)::text AS count, MAX(message) AS message
+     FROM notification_queue
+     WHERE source_type = 'WEIGHT_REMINDER'`
+  );
+  assert(
+    wr1.queued === true &&
+      wr2.queued === false &&
+      Number(reminderAfterOldRes.rows[0]?.count ?? 0) === 1 &&
+      (reminderAfterOldRes.rows[0]?.message ?? "").includes(
+        "[RECORDATORIO SEMANAL DE PESO]"
+      ),
+    "T21.6: Con ultimo registro hace 8 dias y hora >= 12:00, debe encolarse exactamente 1 WEIGHT_REMINDER idempotente"
+  );
+
+  // 21.7 Eliminar ultimo registro restante no falla y deja patient_profile.weight_kg consistente
+  await PatientDossierService.deleteWeightLog(oldWeightEntry.id, "Administrador Clinico");
+  const finalLogsCount = await query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count FROM patient_weight_logs`
+  );
+  assert(
+    Number(finalLogsCount.rows[0]?.count ?? 0) === 0,
+    "T21.7: No deben quedar registros tras eliminar ambos logs"
+  );
+
+  console.log(
+    "  OK: Historico diario, upsert idempotente, sanitizacion PATIENT, enrutamiento y recordatorio semanal verificados."
+  );
+
   await closeDbForTests();
   console.log(
-    "\n=== TODAS LAS PRUEBAS (T1 - T19) PASARON EXITOSAMENTE ==="
+    "\n=== TODAS LAS PRUEBAS (T1 - T21) PASARON EXITOSAMENTE ==="
   );
 }
 
