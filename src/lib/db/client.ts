@@ -113,7 +113,7 @@ function getNeonPool(): Pool {
       connectionString: url,
       max: 2,
       idleTimeoutMillis: 2000,
-      connectionTimeoutMillis: 5000,
+      connectionTimeoutMillis: 10000,
       statement_timeout: 8000,
     });
     pool.on("error", () => {

@@ -40,7 +40,7 @@ BEGIN
         RETURNING days_of_supply_remaining, name, current_stock, presentation
         INTO v_remaining_days, v_med_name, v_current_stock, v_presentation;
 
-        -- Si el inventario conocido no dura para mas de una semana (<= 7 dias), disparar alerta de restock
+        -- Si el inventario conocido no dura para mas de una semana, disparar alerta de restock
         IF FOUND AND v_remaining_days IS NOT NULL AND v_remaining_days <= 7 THEN
             INSERT INTO notification_queue (
                 source_type, source_id, stage, trigger_at, title, message, callback_action_payload, idempotency_key
@@ -49,8 +49,11 @@ BEGIN
                 NEW.medication_id,
                 'LOW_STOCK_7D',
                 NOW(),
-                '[ALERTA DE RESTOCK CRITICO] ' || v_med_name,
-                'Inventario actual: ' || v_current_stock || ' (' || fn_escape_telegram_html(v_presentation) || '). Cobertura estimada: ' || v_remaining_days || ' dias. Se requiere reabastecimiento inmediato.',
+                'Medicamento por agotarse: ' || v_med_name,
+                '<b>Medicamento por agotarse</b>' || E'\n\n' ||
+                '<b>' || fn_escape_telegram_html(v_med_name) || '</b>: quedan ' || v_current_stock ||
+                ' (' || fn_escape_telegram_html(v_presentation) || ', ' || ROUND(v_remaining_days) || ' días, prioridad crítica).' || E'\n' ||
+                'Puedes registrar la compra cuando lo tengas listo.',
                 'ack_restock:' || NEW.medication_id,
                 'RESTOCK_' || NEW.medication_id || '_' || (NOW() AT TIME ZONE 'America/Mexico_City')::date
             ) ON CONFLICT (idempotency_key) DO NOTHING;
@@ -91,8 +94,8 @@ BEGIN
         INSERT INTO notification_queue (source_type, source_id, stage, trigger_at, title, message, callback_action_payload, idempotency_key)
         VALUES (
             p_source_type, p_source_id, '7_DAYS_BEFORE', p_target_datetime - INTERVAL '7 days',
-            '[RECORDATORIO - 1 SEMANA ANTES] ' || p_title,
-            'Fecha programada: ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || v_safe_details,
+            'Recordatorio en 7 días: ' || p_title,
+            'En 7 días tienes: ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || v_safe_details,
             'ack_notif:' || p_source_id || ':7D',
             p_source_type || '_' || p_source_id || '_7D_' || (p_target_datetime AT TIME ZONE 'America/Mexico_City')::date
         ) ON CONFLICT (idempotency_key) DO NOTHING;
@@ -103,8 +106,8 @@ BEGIN
         INSERT INTO notification_queue (source_type, source_id, stage, trigger_at, title, message, callback_action_payload, idempotency_key)
         VALUES (
             p_source_type, p_source_id, '3_DAYS_BEFORE', p_target_datetime - INTERVAL '3 days',
-            '[RECORDATORIO - 3 DIAS ANTES] ' || p_title,
-            'Fecha programada: ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || v_safe_details,
+            'Recordatorio en 3 días: ' || p_title,
+            'En 3 días tienes: ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || v_safe_details,
             'ack_notif:' || p_source_id || ':3D',
             p_source_type || '_' || p_source_id || '_3D_' || (p_target_datetime AT TIME ZONE 'America/Mexico_City')::date
         ) ON CONFLICT (idempotency_key) DO NOTHING;
@@ -115,8 +118,8 @@ BEGIN
         INSERT INTO notification_queue (source_type, source_id, stage, trigger_at, title, message, callback_action_payload, idempotency_key)
         VALUES (
             p_source_type, p_source_id, '1_DAY_BEFORE', p_target_datetime - INTERVAL '1 day',
-            '[RECORDATORIO - 1 DIA ANTES] ' || p_title,
-            'Accion requerida para manana: ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || v_safe_details,
+            'Mañana: ' || p_title,
+            'Para mañana a las ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || v_safe_details,
             'ack_notif:' || p_source_id || ':1D',
             p_source_type || '_' || p_source_id || '_1D_' || (p_target_datetime AT TIME ZONE 'America/Mexico_City')::date
         ) ON CONFLICT (idempotency_key) DO NOTHING;
@@ -126,8 +129,8 @@ BEGIN
     INSERT INTO notification_queue (source_type, source_id, stage, trigger_at, title, message, callback_action_payload, idempotency_key)
     VALUES (
         p_source_type, p_source_id, 'DAY_OF', p_target_datetime,
-        '[RECORDATORIO - HOY] ' || p_title,
-        'Programado para hoy: ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || v_safe_details,
+        'Hoy: ' || p_title,
+        'Programado para hoy a las ' || TO_CHAR(p_target_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') || ' hrs CDMX. ' || v_safe_details,
         'ack_notif:' || p_source_id || ':0D',
         p_source_type || '_' || p_source_id || '_0D_' || (p_target_datetime AT TIME ZONE 'America/Mexico_City')::date
     ) ON CONFLICT (idempotency_key) DO NOTHING;

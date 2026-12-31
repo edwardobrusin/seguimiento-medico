@@ -33,6 +33,7 @@ interface RawMedRow {
   units_per_package: number | null;
   package_price: number | null;
   dose_amount: number;
+  alternate_dose_amount: number | null;
   current_stock: number | null;
   frequency_type: MedFrequencyType;
   frequency_value: number;
@@ -102,6 +103,7 @@ export class MedicationVersionService {
          units_per_package::float8 AS units_per_package,
          package_price::float8 AS package_price,
          dose_amount::float8 AS dose_amount,
+         alternate_dose_amount::float8 AS alternate_dose_amount,
          current_stock::float8 AS current_stock,
          frequency_type, frequency_value, tolerance_window_mins, intake_rule,
          active_days,
@@ -141,6 +143,7 @@ export class MedicationVersionService {
       units_per_package: m.units_per_package,
       package_price: m.package_price,
       dose_amount: m.dose_amount,
+      alternate_dose_amount: m.alternate_dose_amount,
       current_stock: m.current_stock,
       frequency_type: m.frequency_type,
       frequency_value: m.frequency_value,
@@ -197,6 +200,12 @@ export class MedicationVersionService {
       "Dosis por toma",
       String(before.dose_amount),
       String(after.dose_amount)
+    );
+    check(
+      "alternate_dose_amount",
+      "Dosis dia alterno",
+      formatNumOrNull(before.alternate_dose_amount),
+      formatNumOrNull(after.alternate_dose_amount)
     );
     check(
       "frequency",
@@ -503,11 +512,18 @@ export class MedicationVersionService {
       }
 
       const activeDays = normalizeActiveDays(targetSnap.active_days);
+      const alternateDoseAmount =
+        targetSnap.alternate_dose_amount !== undefined &&
+        targetSnap.alternate_dose_amount !== null &&
+        targetSnap.alternate_dose_amount > 0
+          ? targetSnap.alternate_dose_amount
+          : null;
       const dailyRate = calculateEffectiveDailyRate(
         targetSnap.dose_amount,
         targetSnap.frequency_type,
         targetSnap.frequency_value,
-        activeDays
+        activeDays,
+        alternateDoseAmount
       );
 
       const medUpdateRes = await tx.query<Medication>(
@@ -518,6 +534,7 @@ export class MedicationVersionService {
              units_per_package = $5,
              package_price = $6,
              dose_amount = $7,
+             alternate_dose_amount = $23,
              current_stock = $8,
              frequency_type = $9::med_frequency_type,
              frequency_value = $10,
@@ -540,6 +557,7 @@ export class MedicationVersionService {
            units_per_package::float8 AS units_per_package,
            package_price::float8 AS package_price,
            dose_amount::float8 AS dose_amount,
+           alternate_dose_amount::float8 AS alternate_dose_amount,
            current_stock::float8 AS current_stock,
            schedule_start_date::text AS schedule_start_date,
            daily_consumption_rate::float8 AS daily_consumption_rate,
@@ -567,6 +585,7 @@ export class MedicationVersionService {
           targetSnap.is_active ?? true,
           targetSnap.archived_at ?? null,
           targetSnap.discontinuation_reason ?? null,
+          alternateDoseAmount,
         ]
       );
       const updatedMed = medUpdateRes.rows[0];

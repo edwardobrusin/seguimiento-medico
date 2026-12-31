@@ -3,22 +3,17 @@ import { ensureDefaultAuthUsers } from "../auth/seed-users";
 import { escapeHtml, getClinicalDateParts } from "../utils";
 
 function formatClusterMessageHtml(
-  label: string,
   timeHHMM: string,
-  items: Array<{ name: string; dose: string; ruleLabel: string }>,
-  statusLabel: string
+  items: Array<{ name: string; dose: string; ruleLabel?: string }>
 ): string {
-  const lines = items.map(
-    (item, idx) =>
-      `<b>${idx + 1}. ${escapeHtml(item.name)}</b> | Dosis: ${escapeHtml(item.dose)} | Regla: ${escapeHtml(item.ruleLabel)}`
-  );
-  return [
-    `<b>[${escapeHtml(label.toUpperCase())} - ${escapeHtml(timeHHMM)}]</b>`,
-    "----------------------------------------",
-    ...lines,
-    "----------------------------------------",
-    `Estado: ${escapeHtml(statusLabel)}`,
-  ].join("\n");
+  const lines = items.map((item) => {
+    const rule =
+      item.ruleLabel && item.ruleLabel !== "Sin Restriccion"
+        ? ` (${item.ruleLabel.toLowerCase()})`
+        : "";
+    return `- ${escapeHtml(item.name)}: ${escapeHtml(item.dose)}${escapeHtml(rule)}`;
+  });
+  return [`<b>Medicamentos de las ${escapeHtml(timeHHMM)}</b>`, "", ...lines].join("\n");
 }
 
 export async function seedClinicalDatabaseIfEmpty(
@@ -62,7 +57,7 @@ export async function seedClinicalDatabaseIfEmpty(
   const clusterVespertinoId = cVespertino.rows[0].id;
   const clusterCenaId = cCena.rows[0].id;
 
-  // 2. Insertar catalogo real de 7 medicamentos del esquema del paciente
+  // 2. Insertar catalogo real de 8 medicamentos del esquema del paciente
   const medLeflunomida = await db.query<{ id: string }>(
     `INSERT INTO medications (
       name, active_ingredient, presentation, units_per_package, package_price,
@@ -80,14 +75,28 @@ export async function seedClinicalDatabaseIfEmpty(
   const medOmega3 = await db.query<{ id: string }>(
     `INSERT INTO medications (
       name, active_ingredient, presentation, units_per_package, package_price,
-      dose_amount, current_stock, frequency_type, frequency_value,
+      dose_amount, alternate_dose_amount, current_stock, frequency_type, frequency_value,
+      tolerance_window_mins, intake_rule, active_days, schedule_start_date, daily_consumption_rate,
+      purchase_priority, safety_buffer_days, clinical_notes
+    ) VALUES (
+      'Omega 3', 'Acidos grasos Omega-3 (EPA/DHA)', 'Cápsula blanda', 60, 350.00,
+      2, 1, 54, 'DAILY_SLOTS', 1,
+      30, 'WITH_FOOD', NULL, '2026-12-31', 1.5000,
+      3, 7, 'Dosis alternada en el desayuno: 2 cápsulas blandas dia par y 1 cápsula blanda dia impar (desde 2026-12-31). Frasco de 60 cápsulas blandas ($350 MXN).'
+    ) RETURNING id`
+  );
+
+  const medComplejoB = await db.query<{ id: string }>(
+    `INSERT INTO medications (
+      name, active_ingredient, presentation, units_per_package, package_price,
+      dose_amount, alternate_dose_amount, current_stock, frequency_type, frequency_value,
       tolerance_window_mins, intake_rule, active_days, daily_consumption_rate,
       purchase_priority, safety_buffer_days, clinical_notes
     ) VALUES (
-      'Omega 3', 'Acidos grasos Omega-3 (EPA/DHA)', 'Tableta', 60, 350.00,
-      2, 54, 'DAILY_SLOTS', 1,
-      30, 'WITH_FOOD', NULL, 2.0000,
-      3, 7, '2 tabletas en el desayuno todos los dias. Frasco de 60 tabletas ($350 MXN).'
+      'Complejo B', 'Vitaminas del Complejo B', 'Cápsula', NULL, NULL,
+      1, NULL, 40, 'DAILY_SLOTS', 1,
+      30, 'WITH_FOOD', NULL, 1.0000,
+      4, 7, '1 cápsula en el desayuno todos los dias. Inventario inicial de 40 cápsulas.'
     ) RETURNING id`
   );
 
@@ -163,6 +172,7 @@ export async function seedClinicalDatabaseIfEmpty(
 
   const lefluId = medLeflunomida.rows[0].id;
   const omegaId = medOmega3.rows[0].id;
+  const complejoBId = medComplejoB.rows[0].id;
   const roletId = medRolet.rows[0].id;
   const valproatoId = medValproato.rows[0].id;
   const quetiapinaId = medQuetiapina.rows[0].id;
@@ -179,6 +189,11 @@ export async function seedClinicalDatabaseIfEmpty(
     `INSERT INTO medication_schedules (medication_id, cluster_id, ideal_time, effective_clustered_time)
      VALUES ($1, $2, '08:00:00', '08:00:00') RETURNING id`,
     [omegaId, clusterDesayunoId]
+  );
+  const sComplejoB = await db.query<{ id: string }>(
+    `INSERT INTO medication_schedules (medication_id, cluster_id, ideal_time, effective_clustered_time)
+     VALUES ($1, $2, '08:00:00', '08:00:00') RETURNING id`,
+    [complejoBId, clusterDesayunoId]
   );
   const sRolet = await db.query<{ id: string }>(
     `INSERT INTO medication_schedules (medication_id, cluster_id, ideal_time, effective_clustered_time)
@@ -234,6 +249,7 @@ export async function seedClinicalDatabaseIfEmpty(
      ($1, $2, $3, (($15 || ' 08:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), $15::date, 'PENDING', 2),
      ($4, $5, $3, (($15 || ' 08:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), $15::date, 'PENDING', 1),
      ($6, $7, $3, (($15 || ' 08:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), $15::date, 'PENDING', 1),
+     ($18, $19, $3, (($15 || ' 08:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), $15::date, 'PENDING', 1),
      ($8, $9, $3, (($15 || ' 08:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), $15::date, 'PENDING', 3),
      ($6, $10, $11, (($15 || ' 15:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), $15::date, 'PENDING', 1),
      ($8, $12, $13, (($15 || ' 21:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), $15::date, 'PENDING', 3),
@@ -257,14 +273,17 @@ export async function seedClinicalDatabaseIfEmpty(
       todayStr,
       amlodipinoId,
       sAmlo.rows[0].id,
+      complejoBId,
+      sComplejoB.rows[0].id,
     ]
   );
 
   const desayunoItems = [
+    { name: "Complejo B", dose: "1 Cápsula", ruleLabel: "Con Alimentos" },
     ...(isWeekday
       ? [{ name: "Leflunomida 20 mg", dose: "1 Tableta", ruleLabel: "Con Alimentos" }]
       : []),
-    { name: "Omega 3", dose: "2 Tableta", ruleLabel: "Con Alimentos" },
+    { name: "Omega 3", dose: "2 Cápsula blanda", ruleLabel: "Con Alimentos" },
     { name: "Quetiapina 100 mg", dose: "3 Tableta", ruleLabel: "Con Alimentos" },
     { name: "Rolet Sup 80/12.5", dose: "1 Tableta", ruleLabel: "Con Alimentos" },
     { name: "Valproato semisodico 500 mg", dose: "1 Tableta", ruleLabel: "Sin Restriccion" },
@@ -276,21 +295,21 @@ export async function seedClinicalDatabaseIfEmpty(
     ) VALUES
     (
       'MEDICATION_INTAKE', $1::uuid, 'EXACT_TIME', NOW(), 'QUEUED',
-      '[BLOQUE DE MEDICACION - 08:00] Bloque Desayuno',
+      'Medicamentos de las 08:00',
       $2,
       $3,
       $4
     ),
     (
       'MEDICATION_INTAKE', $5::uuid, 'EXACT_TIME', (($6 || ' 15:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), 'QUEUED',
-      '[BLOQUE DE MEDICACION - 15:00] Bloque Vespertino',
+      'Medicamentos de las 15:00',
       $7,
       $8,
       $9
     ),
     (
       'MEDICATION_INTAKE', $10::uuid, 'EXACT_TIME', (($6 || ' 21:00:00')::timestamp AT TIME ZONE 'America/Mexico_City'), 'QUEUED',
-      '[BLOQUE DE MEDICACION - 21:00] Bloque Cena / Noche',
+      'Medicamentos de las 21:00',
       $11,
       $12,
       $13
@@ -298,35 +317,22 @@ export async function seedClinicalDatabaseIfEmpty(
     ON CONFLICT (idempotency_key) DO NOTHING`,
     [
       clusterDesayunoId,
-      formatClusterMessageHtml(
-        "BLOQUE DESAYUNO",
-        "08:00",
-        desayunoItems,
-        "PENDIENTE DE CONFIRMACION"
-      ),
+      formatClusterMessageHtml("08:00", desayunoItems),
       `ack_cluster:${clusterDesayunoId}:${todayStr}`,
       `CLUSTER_${clusterDesayunoId}_${todayStr}`,
       clusterVespertinoId,
       todayStr,
-      formatClusterMessageHtml(
-        "BLOQUE VESPERTINO",
-        "15:00",
-        [{ name: "Valproato semisodico 500 mg", dose: "1 Tableta", ruleLabel: "Sin Restriccion" }],
-        "PENDIENTE DE CONFIRMACION"
-      ),
+      formatClusterMessageHtml("15:00", [
+        { name: "Valproato semisodico 500 mg", dose: "1 tableta", ruleLabel: "Sin Restriccion" },
+      ]),
       `ack_cluster:${clusterVespertinoId}:${todayStr}`,
       `CLUSTER_${clusterVespertinoId}_${todayStr}`,
       clusterCenaId,
-      formatClusterMessageHtml(
-        "BLOQUE CENA / NOCHE",
-        "21:00",
-        [
-          { name: "Amlodipino 5 mg", dose: "1 Tableta", ruleLabel: "Sin Restriccion" },
-          { name: "Quetiapina 100 mg", dose: "3 Tableta", ruleLabel: "Con Alimentos" },
-          { name: "Valproato semisodico 500 mg", dose: "1 Tableta", ruleLabel: "Sin Restriccion" },
-        ],
-        "PENDIENTE DE CONFIRMACION"
-      ),
+      formatClusterMessageHtml("21:00", [
+        { name: "Amlodipino 5 mg", dose: "1 tableta", ruleLabel: "Sin Restriccion" },
+        { name: "Quetiapina 100 mg", dose: "3 tabletas", ruleLabel: "Con Alimentos" },
+        { name: "Valproato semisodico 500 mg", dose: "1 tableta", ruleLabel: "Sin Restriccion" },
+      ]),
       `ack_cluster:${clusterCenaId}:${todayStr}`,
       `CLUSTER_${clusterCenaId}_${todayStr}`,
     ]
@@ -595,7 +601,7 @@ export async function seedClinicalDatabaseIfEmpty(
         receive_med_reminders, receive_restock_alerts, receive_event_reminders, receive_topic_reminders,
         receive_missed_block_alerts, receive_weekly_report, receive_change_alerts, is_active
       ) VALUES
-      ('Cuenta Personal', 'PATIENT', '100100001', TRUE, FALSE, TRUE, FALSE, FALSE, FALSE, FALSE, TRUE),
+      ('Cuenta Personal', 'PATIENT', '100100001', TRUE, TRUE, TRUE, FALSE, FALSE, FALSE, FALSE, TRUE),
       ('Cuidador Principal (Admin)', 'ADMIN', '100100002', FALSE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE),
       ('Familiar Responsable (Admin)', 'ADMIN', '100100003', FALSE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE)`
     );

@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS medications (
     units_per_package NUMERIC(10, 2),
     package_price NUMERIC(12, 2),
     dose_amount NUMERIC(10, 2) NOT NULL,
+    alternate_dose_amount NUMERIC(10, 2) DEFAULT NULL,
     current_stock NUMERIC(10, 2),
     frequency_type med_frequency_type NOT NULL,
     frequency_value INTEGER NOT NULL,
@@ -95,6 +96,7 @@ ALTER TABLE medications ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
 ALTER TABLE medications ADD COLUMN IF NOT EXISTS discontinuation_reason TEXT;
 ALTER TABLE medications ADD COLUMN IF NOT EXISTS active_days JSONB DEFAULT NULL;
 ALTER TABLE medications ADD COLUMN IF NOT EXISTS schedule_start_date DATE DEFAULT NULL;
+ALTER TABLE medications ADD COLUMN IF NOT EXISTS alternate_dose_amount NUMERIC(10, 2) DEFAULT NULL;
 
 ALTER TABLE medications ALTER COLUMN units_per_package DROP NOT NULL;
 ALTER TABLE medications ALTER COLUMN units_per_package DROP DEFAULT;
@@ -132,6 +134,15 @@ DO $$ BEGIN
     ) THEN
         ALTER TABLE medications
         ADD CONSTRAINT chk_meds_dose_pos CHECK (dose_amount > 0);
+    END IF;
+END $$;
+
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_meds_alt_dose_pos'
+    ) THEN
+        ALTER TABLE medications
+        ADD CONSTRAINT chk_meds_alt_dose_pos CHECK (alternate_dose_amount IS NULL OR alternate_dose_amount > 0);
     END IF;
 END $$;
 
@@ -515,6 +526,73 @@ ON CONFLICT (id) DO NOTHING;
 UPDATE patient_profile SET full_name = 'Expediente Personal' WHERE full_name IN ('Paciente (Papa)', 'Papa (Paciente Titular)');
 UPDATE auth_users SET display_name = 'Cuenta Personal' WHERE role = 'PATIENT' AND display_name IN ('Paciente (Papa)', 'Papa (Paciente Titular)', 'Paciente Titular');
 UPDATE auth_users SET display_name = 'Gestion' WHERE role = 'ADMIN' AND display_name = 'Administrador Familiar';
+
+-- Migraciones idempotentes Fase 1: dosis alternada en Omega 3 y alta de Complejo B
+UPDATE medications
+SET presentation = 'Cápsula blanda',
+    dose_amount = 2,
+    alternate_dose_amount = 1,
+    schedule_start_date = '2026-12-31',
+    daily_consumption_rate = 1.5000,
+    updated_at = NOW()
+WHERE LOWER(name) = 'omega 3'
+  AND alternate_dose_amount IS NULL;
+
+DO $$
+DECLARE
+    v_desayuno_id UUID;
+    v_complejo_b_id UUID;
+BEGIN
+    SELECT id
+    INTO v_desayuno_id
+    FROM intake_clusters
+    WHERE is_active = TRUE
+      AND (LOWER(label) LIKE '%desayuno%' OR anchor_time = '08:00:00')
+    ORDER BY anchor_time ASC
+    LIMIT 1;
+
+    IF v_desayuno_id IS NOT NULL THEN
+        SELECT id
+        INTO v_complejo_b_id
+        FROM medications
+        WHERE LOWER(name) = 'complejo b'
+        LIMIT 1;
+
+        IF v_complejo_b_id IS NULL THEN
+            INSERT INTO medications (
+                name, active_ingredient, presentation, units_per_package, package_price,
+                dose_amount, alternate_dose_amount, current_stock,
+                frequency_type, frequency_value, tolerance_window_mins,
+                intake_rule, daily_consumption_rate, purchase_priority, safety_buffer_days
+            ) VALUES (
+                'Complejo B', 'Vitaminas del Complejo B', 'Cápsula', NULL, NULL,
+                1, NULL, 40,
+                'DAILY_SLOTS', 1, 30,
+                'WITH_FOOD', 1.0000, 4, 7
+            )
+            RETURNING id INTO v_complejo_b_id;
+        END IF;
+
+        IF v_complejo_b_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1
+            FROM medication_schedules
+            WHERE medication_id = v_complejo_b_id
+        ) THEN
+            INSERT INTO medication_schedules (
+                medication_id, cluster_id, ideal_time, effective_clustered_time, is_active
+            ) VALUES (
+                v_complejo_b_id, v_desayuno_id, '08:00:00', '08:00:00', TRUE
+            );
+        END IF;
+    END IF;
+END $$;
+
+-- Migracion idempotente Fase 3: habilitar alertas de stock para PATIENT existente
+UPDATE telegram_recipients
+SET receive_restock_alerts = TRUE
+WHERE role = 'PATIENT'
+  AND receive_med_reminders = TRUE
+  AND receive_restock_alerts = FALSE;
 
 -- Indices Parciales de Alta Velocidad para Neon y PGlite
 CREATE INDEX IF NOT EXISTS idx_meds_low_stock ON medications (days_of_supply_remaining) WHERE is_active = TRUE AND days_of_supply_remaining IS NOT NULL AND days_of_supply_remaining <= 7;

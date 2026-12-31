@@ -110,23 +110,64 @@ export function calculateEffectiveDailyRate(
   doseAmount: number,
   frequencyType: MedFrequencyType,
   frequencyValue: number,
-  activeDays?: number[] | null
+  activeDays?: number[] | null,
+  alternateDoseAmount?: number | null
 ): number {
   if (!Number.isFinite(doseAmount) || doseAmount <= 0) return 0;
+  const effectiveDose =
+    alternateDoseAmount != null &&
+    Number.isFinite(alternateDoseAmount) &&
+    alternateDoseAmount > 0
+      ? (doseAmount + alternateDoseAmount) / 2
+      : doseAmount;
   const safeVal = Math.max(1, Number.isFinite(frequencyValue) ? frequencyValue : 1);
   const normalizedDays = normalizeActiveDays(activeDays);
   const activeCount = normalizedDays ? normalizedDays.length : 7;
 
   switch (frequencyType) {
     case "FIXED_HOURS":
-      return Number(((((24 / safeVal) * doseAmount) * activeCount) / 7).toFixed(4));
+      return Number(((((24 / safeVal) * effectiveDose) * activeCount) / 7).toFixed(4));
     case "DAILY_SLOTS":
-      return Number((((safeVal * doseAmount) * activeCount) / 7).toFixed(4));
+      return Number((((safeVal * effectiveDose) * activeCount) / 7).toFixed(4));
     case "INTERVAL_DAYS":
-      return Number((doseAmount / safeVal).toFixed(4));
+      return Number((effectiveDose / safeVal).toFixed(4));
     case "INTERVAL_WEEKS":
-      return Number((doseAmount / (safeVal * 7)).toFixed(4));
+      return Number((effectiveDose / (safeVal * 7)).toFixed(4));
   }
+}
+
+export function resolveDoseForDate(
+  params: {
+    doseAmount: number;
+    alternateDoseAmount?: number | null;
+    scheduleStartDate?: string | null;
+    createdDate?: string | null;
+  },
+  targetDateStr: string
+): number {
+  const { doseAmount, alternateDoseAmount, scheduleStartDate, createdDate } = params;
+  if (
+    alternateDoseAmount == null ||
+    !Number.isFinite(alternateDoseAmount) ||
+    alternateDoseAmount <= 0
+  ) {
+    return doseAmount;
+  }
+
+  const targetSlice = targetDateStr.slice(0, 10);
+  const rawAnchor =
+    scheduleStartDate?.slice(0, 10) ||
+    createdDate?.slice(0, 10) ||
+    targetSlice;
+
+  const anchorMs = new Date(`${rawAnchor}T00:00:00Z`).getTime();
+  const targetMs = new Date(`${targetSlice}T00:00:00Z`).getTime();
+  if (Number.isNaN(anchorMs) || Number.isNaN(targetMs)) {
+    return doseAmount;
+  }
+
+  const diffDays = Math.round((targetMs - anchorMs) / 86400000);
+  return Math.abs(diffDays) % 2 === 0 ? doseAmount : alternateDoseAmount;
 }
 
 export function isDateActiveForMedication(

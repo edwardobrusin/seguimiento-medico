@@ -13,19 +13,28 @@ import type {
   AlertMonitoringSettings,
   AlertStage,
   AlertStatus,
+  ClinicalEventItem,
   EventCategory,
+  FinancialSettings,
   IntakeConstraint,
   IntakeStatus,
+  Medication,
+  PayScheduleType,
   TaskStatus,
   TelegramRecipient,
 } from "@/lib/types/clinical";
+import {
+  DEFAULT_FINANCIAL_SETTINGS,
+  FinancialPlannerService,
+  getNextPaydayInfo,
+} from "./financial-planner.service";
 import { GovernanceAuditService } from "./governance-audit.service";
 
 export const PATIENT_PERSISTENT_KEYBOARD = {
   keyboard: [
     [{ text: "Tomas de hoy" }, { text: "Registrar peso" }],
     [{ text: "Registrar restock" }, { text: "Próximas citas" }],
-    [{ text: "Estado de inventario" }],
+    [{ text: "Estado de inventario" }, { text: "Plan de compras" }],
   ],
   resize_keyboard: true,
   is_persistent: true,
@@ -46,6 +55,9 @@ export const WEIGHT_PROMPT_TEXT =
 export const WEIGHT_INVALID_TEXT =
   "No pude leer ese número. Toca Registrar peso o escribe /peso seguido de tu peso (por ejemplo: /peso 74.5).";
 
+export const WEIGHT_FORCE_REPLY_INVALID_TEXT =
+  "No pude leer ese peso. Escribe solo el número en kilogramos (por ejemplo: 74.5) o escribe cancelar.";
+
 export const WEIGHT_FORCE_REPLY_MARKUP: ForceReplyMarkup = {
   force_reply: true,
   input_field_placeholder: "Ej. 74.5",
@@ -58,7 +70,7 @@ function stripAccents(value: string): string {
 
 export function normalizeTelegramButtonText(text: string): string {
   return stripAccents(text)
-    .replace(/[\[\]]/g, " ")
+    .replace(/[\[\]?¿!¡.,]/g, " ")
     .toLowerCase()
     .replace(/\s+/g, " ")
     .trim();
@@ -71,6 +83,8 @@ const PRESENTATION_INFLECTIONS: Record<string, [string, string]> = {
   comprimidos: ["comprimido", "comprimidos"],
   capsula: ["cápsula", "cápsulas"],
   capsulas: ["cápsula", "cápsulas"],
+  "capsula blanda": ["cápsula blanda", "cápsulas blandas"],
+  "capsulas blandas": ["cápsula blanda", "cápsulas blandas"],
   unidad: ["unidad", "unidades"],
   unidades: ["unidad", "unidades"],
   gota: ["gota", "gotas"],
@@ -141,24 +155,229 @@ export function formatIntakeRuleSuffix(
   return ` (${raw.toLowerCase()})`;
 }
 
-export function parseWeightInput(rawText: string): number | null {
-  const cleaned = rawText
-    .trim()
+export type WeightParseResult =
+  | { ok: true; value: number; hasExplicitUnit: boolean }
+  | { ok: false; reason: "decimal_hint"; suggested: number; raw: number }
+  | { ok: false; reason: "out_of_range" | "invalid" };
+
+export function parseWeightInput(rawText: string): WeightParseResult {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { ok: false, reason: "invalid" };
+  }
+
+  let hasExplicitUnit = false;
+  let cleaned = stripAccents(trimmed)
     .replace(/^\/peso(?:@[a-zA-Z0-9_]+)?\s*/i, "")
-    .replace(/\s*(?:kilogramos|kilogramo|kilos|kilo|kg)\.?\s*$/i, "")
-    .replace(/,/g, ".")
     .trim();
 
+  const prefixRegex =
+    /^(?:hoy\s+)?(?:mi\s+)?(?:peso(?:\s+es|\s+de\s+hoy)?\s*[:=]?\s*|hoy\s+pese\s*|pese\s*)/i;
+  if (prefixRegex.test(cleaned)) {
+    const afterPrefix = cleaned.replace(prefixRegex, "").trim();
+    if (/^peso/i.test(cleaned) || /peso/i.test(cleaned.slice(0, cleaned.length - afterPrefix.length))) {
+      hasExplicitUnit = true;
+    }
+    cleaned = afterPrefix;
+  } else {
+    cleaned = cleaned.replace(/^hoy\s+/i, "").trim();
+  }
+
+  cleaned = cleaned.replace(/[.!?…;,]+$/g, "").trim();
+
+  const suffixRegex =
+    /\s*(?:kilogramos|kilogramo|kilos|kilo|kgs|kg)[.!?…;,]*$/i;
+  if (suffixRegex.test(cleaned)) {
+    hasExplicitUnit = true;
+    cleaned = cleaned.replace(suffixRegex, "").trim();
+  }
+
+  cleaned = cleaned.replace(/[.!?…;,]+$/g, "").replace(/,/g, ".").trim();
+
   if (!/^\d+(?:\.\d+)?$/.test(cleaned)) {
-    return null;
+    return { ok: false, reason: "invalid" };
   }
 
   const parsed = Number(cleaned);
-  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 500) {
-    return null;
+  if (!Number.isFinite(parsed)) {
+    return { ok: false, reason: "invalid" };
   }
-  return Number(parsed.toFixed(2));
+
+  if (/^\d{3}$/.test(cleaned) && parsed >= 251 && parsed <= 999) {
+    return {
+      ok: false,
+      reason: "decimal_hint",
+      suggested: Number((parsed / 10).toFixed(1)),
+      raw: parsed,
+    };
+  }
+
+  if (parsed < 25 || parsed > 250) {
+    return { ok: false, reason: "out_of_range" };
+  }
+
+  return {
+    ok: true,
+    value: Number(parsed.toFixed(2)),
+    hasExplicitUnit,
+  };
 }
+
+function getYesterdayDateStr(todayStr: string): string {
+  const d = new Date(`${todayStr}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
+}
+
+function isExpiredPastDay(
+  dateStr: string,
+  cdmxParts: { dateStr: string; hour: number }
+): boolean {
+  if (!DATE_STR_REGEX.test(dateStr)) return false;
+  if (dateStr >= cdmxParts.dateStr) return false;
+  const yesterdayStr = getYesterdayDateStr(cdmxParts.dateStr);
+  return !(dateStr === yesterdayStr && cdmxParts.hour < 3);
+}
+
+function isYesterdayGraceDay(
+  dateStr: string,
+  cdmxParts: { dateStr: string; hour: number }
+): boolean {
+  if (!DATE_STR_REGEX.test(dateStr)) return false;
+  return dateStr === getYesterdayDateStr(cdmxParts.dateStr) && cdmxParts.hour < 3;
+}
+
+function extractNotificationDateStr(row: {
+  callback_action_payload?: string | null;
+  idempotency_key?: string | null;
+  trigger_date_local?: string | null;
+}): string {
+  const payloadMatch = row.callback_action_payload?.match(
+    /^ack_cluster:[0-9a-f-]+:(\d{4}-\d{2}-\d{2})$/i
+  );
+  if (payloadMatch?.[1]) return payloadMatch[1];
+
+  const keyMatch = row.idempotency_key?.match(
+    /^(?:CLUSTER|LOG|MISSED_CLUSTER|MISSED_LOG)_[0-9a-f-]+_(\d{4}-\d{2}-\d{2})$/i
+  );
+  if (keyMatch?.[1]) return keyMatch[1];
+
+  if (row.trigger_date_local && DATE_STR_REGEX.test(row.trigger_date_local)) {
+    return row.trigger_date_local;
+  }
+
+  return getClinicalDateParts("America/Mexico_City").dateStr;
+}
+
+function formatRestockMedButtonLabel(name: string): string {
+  if (name.length <= 28) return name;
+  return `${name.slice(0, 17)}...${name.slice(-8)}`;
+}
+
+export type SupplyPriorityKey = "critical" | "high" | "medium" | "low";
+
+export interface SupplyPriorityInfo {
+  key: SupplyPriorityKey;
+  label: string;
+  inlineLabel: string;
+}
+
+export function classifySupplyPriority(days: number | null): SupplyPriorityInfo {
+  if (days !== null && Number.isFinite(days) && days <= 7) {
+    return {
+      key: "critical",
+      label: "Prioridad crítica",
+      inlineLabel: "prioridad crítica",
+    };
+  }
+  if (days !== null && Number.isFinite(days) && days <= 15) {
+    return {
+      key: "high",
+      label: "Prioridad alta",
+      inlineLabel: "prioridad alta",
+    };
+  }
+  if (days !== null && Number.isFinite(days) && days <= 30) {
+    return {
+      key: "medium",
+      label: "Prioridad media",
+      inlineLabel: "prioridad media",
+    };
+  }
+  return {
+    key: "low",
+    label: "Prioridad baja",
+    inlineLabel: "prioridad baja",
+  };
+}
+
+function formatSupplyDaysValue(days: number | null): string {
+  if (days === null || !Number.isFinite(days) || days >= 999) return "";
+  if (days < 2) {
+    const oneDec = Number(days.toFixed(1));
+    const text = Number.isInteger(oneDec) ? String(oneDec) : oneDec.toFixed(1);
+    return `${text} ${oneDec === 1 ? "día" : "días"}`;
+  }
+  const rounded = Math.round(days);
+  return `${rounded} ${rounded === 1 ? "día" : "días"}`;
+}
+
+const SHORT_MONTHS_ES = [
+  "ene",
+  "feb",
+  "mar",
+  "abr",
+  "may",
+  "jun",
+  "jul",
+  "ago",
+  "sep",
+  "oct",
+  "nov",
+  "dic",
+];
+
+function formatShortDayMonthEs(isoDate: string): string {
+  const [, mStr, dStr] = isoDate.slice(0, 10).split("-");
+  const day = Number(dStr);
+  const month = SHORT_MONTHS_ES[(Number(mStr) || 1) - 1] ?? "";
+  return `${day} ${month}`;
+}
+
+function formatCurrencyMxnInt(amount: number): string {
+  const rounded = Math.round(amount);
+  const withSep = String(rounded).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return `$${withSep}`;
+}
+
+function formatDateReadable(localDatetime: string): string {
+  const match = localDatetime.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}:\d{2})/);
+  if (!match) return localDatetime;
+  const [, year, mStr, dStr, time] = match;
+  const month = SHORT_MONTHS_ES[(Number(mStr) || 1) - 1] ?? mStr;
+  return `${Number(dStr)} ${month} ${year}, ${time}`;
+}
+
+const KNOWN_PATIENT_BUTTON_ALIASES = new Set([
+  "tomas de hoy",
+  "tomas",
+  "registrar peso",
+  "registrar restock",
+  "restock",
+  "proximas citas",
+  "citas",
+  "estado de inventario",
+  "inventario",
+  "plan de compras",
+  "plan",
+  "compras",
+]);
+
+const KNOWN_ADMIN_BUTTON_ALIASES = new Set([
+  "estado general",
+  "reporte semanal",
+  "cambios recientes",
+]);
 
 function isWeightPromptReply(replyText: string | undefined): boolean {
   if (!replyText) return false;
@@ -184,25 +403,31 @@ export function isAdminTelegramRole(role: string | null | undefined): boolean {
   return ADMIN_TELEGRAM_ROLES.has((role ?? "").trim().toUpperCase());
 }
 
+export interface TelegramMessagePayload {
+  message_id?: number;
+  from?: {
+    id: number | string;
+    first_name?: string;
+    username?: string;
+  };
+  chat: {
+    id: number | string;
+    type?: string;
+  };
+  text?: string;
+  caption?: string;
+  forward_date?: number;
+  forward_origin?: unknown;
+  reply_to_message?: {
+    message_id?: number;
+    text?: string;
+  };
+}
+
 export interface TelegramUpdatePayload {
   update_id?: number;
-  message?: {
-    message_id?: number;
-    from?: {
-      id: number | string;
-      first_name?: string;
-      username?: string;
-    };
-    chat: {
-      id: number | string;
-      type?: string;
-    };
-    text?: string;
-    reply_to_message?: {
-      message_id?: number;
-      text?: string;
-    };
-  };
+  message?: TelegramMessagePayload;
+  edited_message?: TelegramMessagePayload;
   callback_query?: {
     id: string;
     from: {
@@ -330,6 +555,7 @@ const DATE_STR_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 
 const WEEKLY_REPORT_SOURCE_UUID = "00000000-0000-0000-0000-000000000001";
 const WEIGHT_REMINDER_SOURCE_UUID = "00000000-0000-0000-0000-000000000002";
+const RESTOCK_PLAN_SOURCE_UUID = "00000000-0000-0000-0000-000000000003";
 
 const DEFAULT_MONITORING_SETTINGS: AlertMonitoringSettings = {
   id: 1,
@@ -360,15 +586,15 @@ function timingSafeEqualStrings(a: string, b: string): boolean {
   return timingSafeEqual(hashA, hashB);
 }
 
-function clampTelegramHtml(html: string, maxLen = 4096): string {
+export function clampTelegramHtml(html: string, maxLen = 4096): string {
   if (html.length <= maxLen) return html;
-  const suffix = "\n<code>[...mensaje truncado]</code>";
-  const limit = Math.max(0, maxLen - suffix.length);
-  let cut = html.slice(0, limit);
+  const suffix = "\n<i>(mensaje recortado)</i>";
+  const safeLimit = Math.max(1, maxLen - suffix.length - 32);
+  let cut = html.slice(0, safeLimit);
   cut = cut.replace(/<[^>]*$/, "").replace(/&[a-zA-Z0-9#]*$/, "");
 
   const stack: string[] = [];
-  const tagRe = /<(\/?)(b|code)>/gi;
+  const tagRe = /<(\/?)(b|i|code|u|s|pre)>/gi;
   let m: RegExpExecArray | null;
   while ((m = tagRe.exec(cut)) !== null) {
     const isClose = m[1] === "/";
@@ -386,13 +612,6 @@ function clampTelegramHtml(html: string, maxLen = 4096): string {
     .reverse()
     .map((t) => `</${t}>`)
     .join("");
-  const maxBodyLen = Math.max(0, maxLen - closers.length - suffix.length);
-  if (cut.length > maxBodyLen) {
-    cut = cut
-      .slice(0, maxBodyLen)
-      .replace(/<[^>]*$/, "")
-      .replace(/&[a-zA-Z0-9#]*$/, "");
-  }
   return `${cut}${closers}${suffix}`;
 }
 
@@ -441,7 +660,9 @@ export function recipientMatchesSourceType(
     case "MEDICATION_INTAKE":
       return Boolean(recipient.receive_med_reminders);
     case "RESTOCK_ALERT":
-      return isAdmin && Boolean(recipient.receive_restock_alerts);
+      return Boolean(recipient.receive_restock_alerts);
+    case "QUINCENA_RESTOCK_PLAN":
+      return Boolean(recipient.receive_restock_alerts);
     case "CLINICAL_EVENT":
       return Boolean(recipient.receive_event_reminders);
     case "FOLLOW_UP_DEADLINE":
@@ -515,35 +736,57 @@ function redactTelegramToken(text: string): string {
 async function callTelegramApi<T = unknown>(
   token: string,
   method: string,
-  payload?: Record<string, unknown>
+  payload?: Record<string, unknown>,
+  options?: { timeoutMs?: number; maxRetries?: number }
 ): Promise<{ ok: boolean; result?: T; description?: string }> {
-  try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: payload ? JSON.stringify(payload) : undefined,
-      signal: AbortSignal.timeout(4000),
-    });
-    const data = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      result?: T;
-      description?: string;
-    };
-    if (!res.ok || !data.ok) {
-      throw new Error(
-        redactTelegramToken(
+  const timeoutMs = options?.timeoutMs ?? 7000;
+  const maxRetries = options?.maxRetries ?? 1;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: payload ? JSON.stringify(payload) : undefined,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        result?: T;
+        description?: string;
+      };
+      if (!res.ok || !data.ok) {
+        const isServerError = res.status >= 500;
+        const msg = redactTelegramToken(
           data.description || `Telegram API error HTTP ${res.status}`
-        )
-      );
+        );
+        if (isServerError && attempt < maxRetries) {
+          await new Promise((r) => setTimeout(r, 300));
+          continue;
+        }
+        throw new Error(msg);
+      }
+      return { ok: true, result: data.result };
+    } catch (err) {
+      const detail =
+        err instanceof Error
+          ? redactTelegramToken(err.message)
+          : "Error de comunicacion con Telegram API";
+      const isHttp4xx = /HTTP 4\d\d/.test(detail);
+      const isNonRetryableApiError =
+        !isHttp4xx &&
+        !/fetch|network|timeout|abort|timed out|HTTP 5\d\d|ECONN|ENOTFOUND|EAI_AGAIN/i.test(
+          detail
+        );
+      if (attempt < maxRetries && !isHttp4xx && !isNonRetryableApiError) {
+        await new Promise((r) => setTimeout(r, 300));
+        continue;
+      }
+      throw new Error(detail);
     }
-    return { ok: true, result: data.result };
-  } catch (err) {
-    const detail =
-      err instanceof Error
-        ? redactTelegramToken(err.message)
-        : "Error de comunicacion con Telegram API";
-    throw new Error(detail);
   }
+
+  throw new Error("Error de comunicacion con Telegram API");
 }
 
 async function sendTelegramMessageSafe(
@@ -692,18 +935,43 @@ export class TelegramNotificationService {
     return parts.join("\n");
   }
 
+  static async answerCallbackQuerySafe(
+    callbackQueryId: string,
+    text: string
+  ): Promise<void> {
+    const botToken = getBotToken();
+    if (!botToken || !callbackQueryId) return;
+    try {
+      await callTelegramApi(
+        botToken,
+        "answerCallbackQuery",
+        {
+          callback_query_id: callbackQueryId,
+          text: text.slice(0, 200),
+        },
+        { timeoutMs: 4000, maxRetries: 0 }
+      );
+    } catch {
+      // Mejor esfuerzo para evitar spinner colgado
+    }
+  }
+
   static formatClusterStateHtml(
     label: string,
     timeHHMM: string,
     items: Array<{ name: string; dose: string; ruleLabel: string; status: string }>,
-    footerStatus?: string
+    footerStatus?: string,
+    options?: { isYesterdayGrace?: boolean }
   ): string {
     const isSingle =
       items.length === 1 &&
       /individual|dedicado/i.test(label);
+    const timeLabel = options?.isYesterdayGrace
+      ? `(ayer, ${escapeHtml(timeHHMM)})`
+      : `de las ${escapeHtml(timeHHMM)}`;
     const heading = isSingle
-      ? `Medicamento de las ${escapeHtml(timeHHMM)}`
-      : `Medicamentos de las ${escapeHtml(timeHHMM)}`;
+      ? `Medicamento ${timeLabel}`
+      : `Medicamentos ${timeLabel}`;
     const itemLines = items.map((item) => {
       const ruleSuffix = formatIntakeRuleSuffix(item.ruleLabel);
       const statusSuffix =
@@ -757,35 +1025,88 @@ export class TelegramNotificationService {
 
   static buildRestockInlineKeyboard(
     medId: string,
-    unitsPerPackage: number
+    unitsPerPackage: number | null,
+    options?: { includeNavigation?: boolean }
   ): InlineKeyboardMarkup {
-    const pkg = Math.max(1, Math.round(unitsPerPackage || 30));
-    return {
-      inline_keyboard: [
+    const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+
+    if (
+      unitsPerPackage === null ||
+      !Number.isFinite(unitsPerPackage) ||
+      unitsPerPackage <= 0
+    ) {
+      rows.push(
+        [
+          {
+            text: "+7 unidades",
+            callback_data: truncateCallbackData(`restock_preview:${medId}:7`),
+          },
+          {
+            text: "+10 unidades",
+            callback_data: truncateCallbackData(`restock_preview:${medId}:10`),
+          },
+        ],
+        [
+          {
+            text: "+14 unidades",
+            callback_data: truncateCallbackData(`restock_preview:${medId}:14`),
+          },
+          {
+            text: "+28 unidades",
+            callback_data: truncateCallbackData(`restock_preview:${medId}:28`),
+          },
+        ],
+        [
+          {
+            text: "+30 unidades",
+            callback_data: truncateCallbackData(`restock_preview:${medId}:30`),
+          },
+        ]
+      );
+    } else {
+      const pkg = Math.max(1, Math.round(unitsPerPackage));
+      rows.push(
         [
           {
             text: `+1 envase (+${pkg})`,
-            callback_data: truncateCallbackData(`restock_add:${medId}:${pkg}`),
+            callback_data: truncateCallbackData(
+              `restock_preview:${medId}:${pkg}`
+            ),
           },
           {
             text: `+2 envases (+${pkg * 2})`,
             callback_data: truncateCallbackData(
-              `restock_add:${medId}:${pkg * 2}`
+              `restock_preview:${medId}:${pkg * 2}`
             ),
           },
         ],
         [
           {
             text: "+10 unidades",
-            callback_data: truncateCallbackData(`restock_add:${medId}:10`),
+            callback_data: truncateCallbackData(`restock_preview:${medId}:10`),
           },
           {
             text: "+5 unidades",
-            callback_data: truncateCallbackData(`restock_add:${medId}:5`),
+            callback_data: truncateCallbackData(`restock_preview:${medId}:5`),
           },
-        ],
-      ],
-    };
+        ]
+      );
+    }
+
+    if (options?.includeNavigation) {
+      rows.push([
+        {
+          text: "Cambiar medicamento",
+          callback_data: "restock_back",
+        },
+        {
+          text: "Cancelar",
+          callback_data: "restock_cancel",
+        },
+      ]);
+    }
+
+    return { inline_keyboard: rows };
   }
 
   static buildInlineKeyboard(notif: {
@@ -1251,6 +1572,75 @@ export class TelegramNotificationService {
     return { queued: (insRes.rowCount ?? 0) > 0, idempotencyKey };
   }
 
+  /**
+   * Encola el aviso automatico pre-quincena (plan de compras) cuando faltan 2 dias o menos
+   * para la proxima quincena y la hora local CDMX es >= 15:00.
+   */
+  static async evaluateRestockPlanSchedule(
+    now: Date = new Date(),
+    options?: {
+      preloadedPaydayInfo?: { nextPayDate: string; daysUntilPayday: number };
+      skipExistingCheck?: boolean;
+    }
+  ): Promise<{ queued: boolean; idempotencyKey?: string }> {
+    const parts = getClinicalDateParts("America/Mexico_City", now);
+    if (parts.hour < 15) {
+      return { queued: false };
+    }
+
+    let paydayInfo = options?.preloadedPaydayInfo ?? null;
+    if (!paydayInfo) {
+      const fs = await FinancialPlannerService.getFinancialSettings();
+      paydayInfo = getNextPaydayInfo(fs, parts.dateStr);
+    }
+
+    if (
+      !paydayInfo ||
+      paydayInfo.daysUntilPayday < 0 ||
+      paydayInfo.daysUntilPayday > 2
+    ) {
+      return { queued: false };
+    }
+
+    const idempotencyKey = `QUINCENA_PLAN_${paydayInfo.nextPayDate}`;
+    if (!options?.skipExistingCheck) {
+      const existing = await query<{ id: string }>(
+        `SELECT id
+         FROM notification_queue
+         WHERE source_type = 'QUINCENA_RESTOCK_PLAN'
+           AND source_id = $1::uuid
+           AND idempotency_key = $2
+         LIMIT 1`,
+        [RESTOCK_PLAN_SOURCE_UUID, idempotencyKey]
+      );
+      if (existing.rows.length > 0) {
+        return { queued: false };
+      }
+    }
+
+    const planHtml = await this.generatePatientRestockPlanHtml(2);
+    const insRes = await query<{ id: string }>(
+      `INSERT INTO notification_queue (
+         source_type, source_id, stage, trigger_at, status,
+         title, message, callback_action_payload, idempotency_key
+       ) VALUES (
+         'QUINCENA_RESTOCK_PLAN', $1::uuid, 'DAY_OF', NOW(), 'QUEUED',
+         $2, $3, $4, $5
+       )
+       ON CONFLICT (idempotency_key) DO NOTHING
+       RETURNING id`,
+      [
+        RESTOCK_PLAN_SOURCE_UUID,
+        `Plan de compras (${formatShortDayMonthEs(paydayInfo.nextPayDate)})`,
+        planHtml,
+        truncateCallbackData(`ack_notif:${idempotencyKey}`),
+        idempotencyKey,
+      ]
+    );
+
+    return { queued: (insRes.rowCount ?? 0) > 0, idempotencyKey };
+  }
+
   static async queueWeeklyReportNow(actor = "Admin Web"): Promise<{
     dispatched: number;
     reportHtml: string;
@@ -1621,6 +2011,12 @@ export class TelegramNotificationService {
       has_weekly_weight_reminder: boolean;
       has_due_queue: boolean;
       earliest_pending_anchor_mins: number | null;
+      fs_pay_schedule_type: string | null;
+      fs_payday_1: number | null;
+      fs_payday_2: number | null;
+      fs_biweekly_anchor_date: string | null;
+      fs_planning_horizon_quincenas: number | null;
+      last_restock_plan_key: string | null;
     };
 
     let preflight: PreflightRow | null = null;
@@ -1636,6 +2032,11 @@ export class TelegramNotificationService {
            ams.weekly_report_hour,
            ams.notify_admin_on_patient_change,
            ams.updated_at,
+           fs.pay_schedule_type AS fs_pay_schedule_type,
+           fs.payday_1 AS fs_payday_1,
+           fs.payday_2 AS fs_payday_2,
+           fs.biweekly_anchor_date::text AS fs_biweekly_anchor_date,
+           fs.planning_horizon_quincenas AS fs_planning_horizon_quincenas,
            EXISTS (
              SELECT 1
              FROM medication_schedules ms
@@ -1680,6 +2081,14 @@ export class TelegramNotificationService {
                AND (nq.locked_until IS NULL OR nq.locked_until < NOW())
            ) AS has_due_queue,
            (
+             SELECT nq.idempotency_key
+             FROM notification_queue nq
+             WHERE nq.source_type = 'QUINCENA_RESTOCK_PLAN'
+               AND nq.source_id = '00000000-0000-0000-0000-000000000003'::uuid
+             ORDER BY nq.trigger_at DESC
+             LIMIT 1
+           ) AS last_restock_plan_key,
+           (
              SELECT MIN(
                EXTRACT(HOUR FROM COALESCE(
                  ic.anchor_time,
@@ -1710,6 +2119,7 @@ export class TelegramNotificationService {
                )
            ) AS earliest_pending_anchor_mins
          FROM alert_monitoring_settings ams
+         LEFT JOIN financial_settings fs ON fs.id = 1
          WHERE ams.id = 1
          LIMIT 1`,
         [todayStr, weeklyKeyCdmx, weightReminderKeyCdmx]
@@ -1859,6 +2269,53 @@ export class TelegramNotificationService {
       }
     }
 
+    const fsForPlan: Partial<FinancialSettings> = preflight
+      ? {
+          pay_schedule_type:
+            (preflight.fs_pay_schedule_type as PayScheduleType | null) ??
+            DEFAULT_FINANCIAL_SETTINGS.pay_schedule_type,
+          payday_1:
+            preflight.fs_payday_1 ?? DEFAULT_FINANCIAL_SETTINGS.payday_1,
+          payday_2:
+            preflight.fs_payday_2 ?? DEFAULT_FINANCIAL_SETTINGS.payday_2,
+          biweekly_anchor_date: preflight.fs_biweekly_anchor_date ?? null,
+          planning_horizon_quincenas:
+            preflight.fs_planning_horizon_quincenas ??
+            DEFAULT_FINANCIAL_SETTINGS.planning_horizon_quincenas,
+        }
+      : DEFAULT_FINANCIAL_SETTINGS;
+
+    const paydayInfo = getNextPaydayInfo(fsForPlan, todayStr);
+    const restockPlanKey = paydayInfo
+      ? `QUINCENA_PLAN_${paydayInfo.nextPayDate}`
+      : null;
+    const shouldCheckRestockPlan =
+      Boolean(paydayInfo && restockPlanKey) &&
+      (paydayInfo?.daysUntilPayday ?? 99) >= 0 &&
+      (paydayInfo?.daysUntilPayday ?? 99) <= 2 &&
+      cdmxParts.hour >= 15 &&
+      (!preflight || preflight.last_restock_plan_key !== restockPlanKey);
+
+    if (shouldCheckRestockPlan && paydayInfo) {
+      try {
+        const planRes = await this.evaluateRestockPlanSchedule(now, {
+          preloadedPaydayInfo: paydayInfo,
+          skipExistingCheck: Boolean(preflight),
+        });
+        if (planRes.queued) {
+          mayHaveEnqueued = true;
+        }
+      } catch (err) {
+        preflightErrors.push({
+          id: "PREFLIGHT_RESTOCK_PLAN",
+          title: "Plan de compras quincenal",
+          error: redactTelegramToken(
+            err instanceof Error ? err.message : "Error desconocido"
+          ),
+        });
+      }
+    }
+
     if (preflight && !preflight.has_due_queue && !mayHaveEnqueued) {
       return {
         dispatched: 0,
@@ -1954,13 +2411,32 @@ export class TelegramNotificationService {
         notif.source_type === "WEEKLY_REPORT" ||
         notif.source_type === "MISSED_INTAKE_ALERT" ||
         notif.source_type === "PATIENT_CHANGE_ALERT" ||
-        notif.source_type === "WEIGHT_REMINDER"
+        notif.source_type === "WEIGHT_REMINDER" ||
+        notif.source_type === "RESTOCK_ALERT" ||
+        notif.source_type === "QUINCENA_RESTOCK_PLAN"
           ? notif.message
           : `<b>${escapeHtml(notif.title)}</b>\n${notif.message}`;
       let replyMarkup: InlineKeyboardMarkup;
       let updatedMessageText: string | null = null;
 
       if (notif.source_type === "MEDICATION_INTAKE") {
+        const cdmxNow = getClinicalDateParts("America/Mexico_City");
+        const notifDateStr = extractNotificationDateStr(notif);
+        if (isExpiredPastDay(notifDateStr, cdmxNow)) {
+          await query(
+            `UPDATE notification_queue
+             SET status = 'ACKNOWLEDGED',
+                 acknowledged_at = COALESCE(acknowledged_at, NOW()),
+                 acknowledged_by_chat_id = COALESCE(acknowledged_by_chat_id, 'SYSTEM_EXPIRED'),
+                 last_error = 'Expirado: recordatorio de un día anterior fuera de la ventana de gracia nocturna.',
+                 locked_until = NULL
+             WHERE id = $1`,
+            [notif.id]
+          );
+          continue;
+        }
+        const isYesterdayGrace = isYesterdayGraceDay(notifDateStr, cdmxNow);
+
         const isSingleLogNotif =
           notif.idempotency_key.startsWith("LOG_") ||
           Boolean(notif.callback_action_payload?.startsWith("ack_log:"));
@@ -2022,7 +2498,9 @@ export class TelegramNotificationService {
                 ruleLabel: singleRow.intake_rule,
                 status: singleRow.status,
               },
-            ]
+            ],
+            undefined,
+            { isYesterdayGrace }
           );
           updatedMessageText = htmlBody;
           replyMarkup = {
@@ -2042,17 +2520,7 @@ export class TelegramNotificationService {
             ],
           };
         } else {
-          const payloadDateMatch =
-            notif.callback_action_payload?.match(
-              /^ack_cluster:[0-9a-f-]+:(\d{4}-\d{2}-\d{2})$/i
-            ) ??
-            notif.idempotency_key.match(
-              /^CLUSTER_[0-9a-f-]+_(\d{4}-\d{2}-\d{2})$/i
-            );
-          const triggerDate =
-            payloadDateMatch?.[1] ||
-            notif.trigger_date_local ||
-            getClinicalDateParts("America/Mexico_City").dateStr;
+          const triggerDate = notifDateStr;
           const clusterState = await this.getClusterStateForDate(
             notif.source_id,
             triggerDate
@@ -2080,7 +2548,8 @@ export class TelegramNotificationService {
             clusterState.label,
             clusterState.timeHHMM,
             clusterState.items,
-            footerStatus
+            footerStatus,
+            { isYesterdayGrace }
           );
           updatedMessageText = htmlBody;
           replyMarkup = this.buildClusterInlineKeyboard(
@@ -2091,15 +2560,47 @@ export class TelegramNotificationService {
           );
         }
       } else if (notif.source_type === "RESTOCK_ALERT") {
-        const medRes = await query<{ units_per_package: number }>(
-          `SELECT units_per_package::float8 AS units_per_package
+        const medRes = await query<{
+          name: string;
+          presentation: string;
+          current_stock: number | null;
+          days_of_supply_remaining: number | null;
+          units_per_package: number | null;
+        }>(
+          `SELECT
+             name,
+             presentation,
+             current_stock::float8 AS current_stock,
+             days_of_supply_remaining::float8 AS days_of_supply_remaining,
+             units_per_package::float8 AS units_per_package
            FROM medications
            WHERE id = $1::uuid`,
           [notif.source_id]
         );
-        const unitsPerPackage = Number(
-          medRes.rows[0]?.units_per_package ?? 30
-        );
+        const medRow = medRes.rows[0];
+        const unitsPerPackage = medRow?.units_per_package ?? null;
+        if (medRow) {
+          const stockText =
+            medRow.current_stock !== null
+              ? formatHumanDose(medRow.current_stock, medRow.presentation)
+              : "sin stock registrado";
+          const priority = classifySupplyPriority(
+            medRow.days_of_supply_remaining
+          );
+          const daysPart = formatSupplyDaysValue(
+            medRow.days_of_supply_remaining
+          );
+          const detailParen = daysPart
+            ? ` (${daysPart}, ${priority.inlineLabel})`
+            : ` (${priority.inlineLabel})`;
+          htmlBody = [
+            "<b>Medicamento por agotarse</b>",
+            "",
+            `<b>${escapeHtml(medRow.name)}</b>: quedan ${escapeHtml(stockText)}${detailParen}.`,
+            "Puedes registrar la compra cuando lo tengas listo.",
+          ].join("\n");
+          updatedMessageText = htmlBody;
+        }
         replyMarkup = this.buildRestockInlineKeyboard(
           notif.source_id,
           unitsPerPackage
@@ -2138,6 +2639,11 @@ export class TelegramNotificationService {
 
       for (const recipient of targets) {
         if (botToken) {
+          const remainingMs = deadlineMs - Date.now();
+          if (idx > 0 && remainingMs <= 500) {
+            errors.push(`${recipient.telegram_chat_id}: Presupuesto de cron agotado.`);
+            continue;
+          }
           try {
             const resp = await callTelegramApi<{ message_id: number }>(
               botToken,
@@ -2147,6 +2653,10 @@ export class TelegramNotificationService {
                 text: clampedBody,
                 parse_mode: "HTML",
                 reply_markup: replyMarkup,
+              },
+              {
+                timeoutMs: Math.max(1000, Math.min(4000, remainingMs)),
+                maxRetries: 0,
               }
             );
             if (resp.result?.message_id !== undefined) {
@@ -2251,48 +2761,45 @@ export class TelegramNotificationService {
       return lines.join("\n");
     }
 
-    const formatDaysSuffix = (days: number | null): string => {
-      if (days === null || !Number.isFinite(days) || days >= 999) return "";
-      const rounded = Math.round(days);
-      return ` (${rounded} ${rounded === 1 ? "día" : "días"})`;
+    const buckets: Record<
+      SupplyPriorityKey,
+      { label: string; rows: typeof medsRes.rows }
+    > = {
+      critical: { label: "Prioridad crítica", rows: [] },
+      high: { label: "Prioridad alta", rows: [] },
+      medium: { label: "Prioridad media", rows: [] },
+      low: { label: "Prioridad baja", rows: [] },
     };
+    const noStock: typeof medsRes.rows = [];
 
-    const lowStock = medsRes.rows.filter(
-      (m) =>
-        m.current_stock !== null &&
-        m.days_of_supply_remaining !== null &&
-        m.days_of_supply_remaining <= 7
-    );
-    const covered = medsRes.rows.filter(
-      (m) =>
-        m.current_stock !== null &&
-        (m.days_of_supply_remaining === null ||
-          m.days_of_supply_remaining > 7)
-    );
-    const noStock = medsRes.rows.filter((m) => m.current_stock === null);
-
-    if (lowStock.length > 0) {
-      lines.push("", "<b>Por agotarse</b>");
-      for (const med of lowStock) {
-        const stockText = formatHumanDose(
-          med.current_stock as number,
-          med.presentation
-        );
-        lines.push(
-          `- ${escapeHtml(med.name)}: ${escapeHtml(stockText)}${formatDaysSuffix(med.days_of_supply_remaining)}`
-        );
+    for (const med of medsRes.rows) {
+      if (med.current_stock === null) {
+        noStock.push(med);
+      } else {
+        const p = classifySupplyPriority(med.days_of_supply_remaining);
+        buckets[p.key].rows.push(med);
       }
     }
 
-    if (covered.length > 0) {
-      lines.push("", "<b>Con cobertura</b>");
-      for (const med of covered) {
+    const priorityOrder: SupplyPriorityKey[] = [
+      "critical",
+      "high",
+      "medium",
+      "low",
+    ];
+    for (const key of priorityOrder) {
+      const group = buckets[key];
+      if (group.rows.length === 0) continue;
+      lines.push("", `<b>${group.label}</b>`);
+      for (const med of group.rows) {
         const stockText = formatHumanDose(
           med.current_stock as number,
           med.presentation
         );
+        const daysPart = formatSupplyDaysValue(med.days_of_supply_remaining);
+        const daysSuffix = daysPart ? ` (${daysPart})` : "";
         lines.push(
-          `- ${escapeHtml(med.name)}: ${escapeHtml(stockText)}${formatDaysSuffix(med.days_of_supply_remaining)}`
+          `- ${escapeHtml(med.name)}: ${escapeHtml(stockText)}${daysSuffix}`
         );
       }
     }
@@ -2301,6 +2808,196 @@ export class TelegramNotificationService {
       lines.push("", "<b>Sin stock registrado</b>");
       for (const med of noStock) {
         lines.push(`- ${escapeHtml(med.name)}`);
+      }
+    }
+
+    return lines.join("\n");
+  }
+
+  static async generatePatientRestockPlanHtml(
+    bucketsToShow = 2
+  ): Promise<string> {
+    type PlanPayload = {
+      settings: FinancialSettings | null;
+      medications: Medication[];
+      events: ClinicalEventItem[];
+    };
+
+    const planRes = await query<{ payload: PlanPayload | string }>(
+      `WITH
+       settings_cte AS (
+         SELECT
+           id, currency, pay_schedule_type, payday_1, payday_2,
+           biweekly_anchor_date::text AS biweekly_anchor_date,
+           quincenal_budget_cap::float8 AS quincenal_budget_cap,
+           monthly_budget_cap::float8 AS monthly_budget_cap,
+           safety_buffer_days, planning_horizon_quincenas,
+           include_events_in_plan, updated_at
+         FROM financial_settings
+         WHERE id = 1
+         LIMIT 1
+       ),
+       meds_cte AS (
+         SELECT
+           id, name, active_ingredient, presentation,
+           units_per_package::float8 AS units_per_package,
+           package_price::float8 AS package_price,
+           dose_amount::float8 AS dose_amount,
+           alternate_dose_amount::float8 AS alternate_dose_amount,
+           current_stock::float8 AS current_stock,
+           frequency_type, frequency_value, tolerance_window_mins,
+           intake_rule, active_days,
+           schedule_start_date::text AS schedule_start_date,
+           daily_consumption_rate::float8 AS daily_consumption_rate,
+           days_of_supply_remaining::float8 AS days_of_supply_remaining,
+           preferred_pharmacy, purchase_priority, safety_buffer_days,
+           clinical_notes, is_active, archived_at, discontinuation_reason,
+           created_at, updated_at
+         FROM medications
+         WHERE is_active = TRUE
+         ORDER BY days_of_supply_remaining ASC NULLS LAST, name ASC
+       ),
+       events_cte AS (
+         SELECT
+           id, title, category, specialist_or_center, location_address,
+           event_datetime, is_recurring, recurrence_interval_days,
+           medication_id, parent_event_id, preparation_instructions,
+           estimated_cost::float8 AS estimated_cost,
+           actual_cost::float8 AS actual_cost,
+           periodicity_label, date_is_estimated, notes,
+           is_completed, completed_at, created_at, updated_at
+         FROM clinical_events
+         WHERE is_completed = FALSE
+         ORDER BY event_datetime ASC
+       )
+       SELECT json_build_object(
+         'settings', (SELECT row_to_json(settings_cte) FROM settings_cte),
+         'medications', COALESCE((SELECT json_agg(row_to_json(meds_cte)) FROM meds_cte), '[]'::json),
+         'events', COALESCE((SELECT json_agg(row_to_json(events_cte)) FROM events_cte), '[]'::json)
+       ) AS payload`
+    );
+
+    const rawPayload = planRes.rows[0]?.payload;
+    const payload: PlanPayload =
+      typeof rawPayload === "string"
+        ? (JSON.parse(rawPayload) as PlanPayload)
+        : rawPayload ?? { settings: null, medications: [], events: [] };
+
+    const meds = payload.medications ?? [];
+    const events = payload.events ?? [];
+    const snapshot = FinancialPlannerService.buildFinancialSnapshot(
+      meds,
+      events,
+      payload.settings,
+      []
+    );
+
+    const medById = new Map<string, Medication>();
+    for (const m of meds) {
+      medById.set(m.id, m);
+    }
+
+    const visibleBuckets = snapshot.buckets.slice(
+      0,
+      Math.max(1, bucketsToShow)
+    );
+    const lines: string[] = ["<b>Plan de compras</b>"];
+
+    let bucketsWithItems = 0;
+    let hasCriticalOrHigh = false;
+
+    visibleBuckets.forEach((bucket, idx) => {
+      const heading =
+        idx === 0
+          ? `Próxima quincena (${formatShortDayMonthEs(bucket.pay_date)})`
+          : idx === 1
+          ? `Siguiente quincena (${formatShortDayMonthEs(bucket.pay_date)})`
+          : `Quincena ${idx + 1} (${formatShortDayMonthEs(bucket.pay_date)})`;
+
+      lines.push("", `<b>${escapeHtml(heading)}</b>`);
+
+      if (bucket.purchases.length === 0 && bucket.events.length === 0) {
+        lines.push("Sin compras previstas para esta quincena.");
+        return;
+      }
+
+      bucketsWithItems += 1;
+
+      const groupedPurchases = new Map<
+        string,
+        {
+          medication_id: string;
+          medication_name: string;
+          packages: number;
+          total_cost: number;
+          urgent_before_payday: boolean;
+        }
+      >();
+      for (const purchase of bucket.purchases) {
+        const existing = groupedPurchases.get(purchase.medication_id);
+        if (existing) {
+          existing.packages += purchase.packages;
+          existing.total_cost += purchase.total_cost;
+          existing.urgent_before_payday =
+            existing.urgent_before_payday || purchase.urgent_before_payday;
+        } else {
+          groupedPurchases.set(purchase.medication_id, {
+            medication_id: purchase.medication_id,
+            medication_name: purchase.medication_name,
+            packages: purchase.packages,
+            total_cost: purchase.total_cost,
+            urgent_before_payday: purchase.urgent_before_payday,
+          });
+        }
+      }
+
+      for (const purchase of groupedPurchases.values()) {
+        const med = medById.get(purchase.medication_id);
+        const daysRemaining = med?.days_of_supply_remaining ?? null;
+        const priority = classifySupplyPriority(daysRemaining);
+        if (priority.key === "critical" || priority.key === "high") {
+          hasCriticalOrHigh = true;
+        }
+        const pkgLabel =
+          purchase.packages === 1
+            ? "1 envase"
+            : `${purchase.packages} envases`;
+        const costText =
+          Number.isFinite(purchase.total_cost) && purchase.total_cost > 0
+            ? ` (${formatCurrencyMxnInt(purchase.total_cost)})`
+            : "";
+        const daysPart = formatSupplyDaysValue(daysRemaining);
+        const daysParen = daysPart ? ` (${daysPart})` : "";
+        const urgentSuffix = purchase.urgent_before_payday
+          ? " (compra antes de quincena)"
+          : "";
+        lines.push(
+          `- ${escapeHtml(purchase.medication_name)}: ${pkgLabel}${costText} - ${priority.inlineLabel}${daysParen}${urgentSuffix}`
+        );
+      }
+
+      for (const evt of bucket.events) {
+        const costText =
+          Number.isFinite(evt.estimated_cost) && evt.estimated_cost > 0
+            ? `: ${formatCurrencyMxnInt(evt.estimated_cost)}`
+            : "";
+        lines.push(`- ${escapeHtml(evt.title)}${costText}`);
+      }
+
+      lines.push(`Total estimado: ${formatCurrencyMxnInt(bucket.total_cost)}`);
+    });
+
+    if (bucketsWithItems >= 2 || hasCriticalOrHigh) {
+      lines.push(
+        "",
+        "Sugerencia: prioriza primero los de prioridad crítica y alta, y deja los de prioridad media o baja para la siguiente quincena para repartir el gasto."
+      );
+    }
+
+    if (snapshot.incomplete_pricing_medications.length > 0) {
+      lines.push("", "<b>Pendientes de stock o precio</b>");
+      for (const inc of snapshot.incomplete_pricing_medications) {
+        lines.push(`- ${escapeHtml(inc.name)}`);
       }
     }
 
@@ -2656,19 +3353,32 @@ export class TelegramNotificationService {
       title: string;
       message: string;
       telegram_message_ids: unknown;
-    }>
+    }>,
+    options?: {
+      excludeRef?: { chat_id: string | number; message_id: number };
+      origin?: "WEB" | "TELEGRAM";
+    }
   ): Promise<void> {
     if (notifications.length === 0) {
       return;
     }
 
     const botToken = getBotToken();
+    const originFooter =
+      options?.origin === "TELEGRAM"
+        ? "Actualizado desde Telegram."
+        : "Actualizado desde el panel web.";
 
     for (const notif of notifications) {
+      const stockLabel = formatHumanDose(
+        medication.current_stock,
+        medication.presentation
+      );
       const updatedHtml = [
-        `<b>${escapeHtml(notif.title)}</b>`,
-        `Inventario actualizado: ${medication.current_stock} (${escapeHtml(medication.presentation)}) | Cobertura: ${medication.days_of_supply_remaining} dias.`,
-        "<code>[ACTUALIZADO DESDE EL PANEL WEB]</code>",
+        `<b>${escapeHtml(medication.name)}</b>`,
+        "",
+        `Stock actualizado: ${escapeHtml(stockLabel)}.`,
+        originFooter,
       ].join("\n");
 
       await query(
@@ -2685,11 +3395,113 @@ export class TelegramNotificationService {
 
       for (const ref of refs) {
         if (ref.simulated) continue;
+        if (
+          options?.excludeRef &&
+          String(ref.chat_id) === String(options.excludeRef.chat_id) &&
+          ref.message_id === options.excludeRef.message_id
+        ) {
+          continue;
+        }
         await editTelegramMessageSafe(
           botToken,
           ref.chat_id,
           ref.message_id,
           updatedHtml,
+          { inline_keyboard: [] }
+        );
+      }
+    }
+  }
+
+  private static async buildRestockMenuPayload(): Promise<{
+    hasMeds: boolean;
+    statusHtml: string;
+    inlineKeyboard?: InlineKeyboardMarkup;
+  }> {
+    const medsRes = await query<{
+      id: string;
+      name: string;
+      presentation: string;
+      current_stock: number | null;
+      days_of_supply_remaining: number | null;
+    }>(
+      `SELECT
+         id,
+         name,
+         presentation,
+         current_stock::float8 AS current_stock,
+         days_of_supply_remaining::float8 AS days_of_supply_remaining
+       FROM medications
+       WHERE is_active = TRUE
+       ORDER BY days_of_supply_remaining ASC NULLS FIRST, name ASC`
+    );
+
+    if (medsRes.rows.length === 0) {
+      return {
+        hasMeds: false,
+        statusHtml: "No hay medicamentos activos registrados.",
+      };
+    }
+
+    const statusHtml = [
+      "<b>Registrar restock</b>",
+      "",
+      "Elige el medicamento al que deseas agregar unidades:",
+    ].join("\n");
+
+    const rows: Array<Array<{ text: string; callback_data: string }>> =
+      medsRes.rows.map((m) => {
+        const label = formatRestockMedButtonLabel(m.name);
+        return [
+          {
+            text:
+              m.current_stock === null
+                ? `${label} (sin stock)`
+                : `${label} (${m.current_stock} u.)`,
+            callback_data: truncateCallbackData(`restock_sel:${m.id}`),
+          },
+        ];
+      });
+
+    rows.push([{ text: "Cancelar", callback_data: "restock_cancel" }]);
+
+    return {
+      hasMeds: true,
+      statusHtml,
+      inlineKeyboard: { inline_keyboard: rows },
+    };
+  }
+
+  private static async acknowledgeAndClearWeightReminders(
+    botToken: string | null,
+    fromId: string
+  ): Promise<void> {
+    const ackRes = await query<{
+      id: string;
+      message: string;
+      telegram_message_ids: unknown;
+    }>(
+      `UPDATE notification_queue
+       SET status = 'ACKNOWLEDGED',
+           acknowledged_at = NOW(),
+           acknowledged_by_chat_id = $1
+       WHERE source_type = 'WEIGHT_REMINDER'
+         AND status = 'SENT'
+       RETURNING id, message, telegram_message_ids`,
+      [fromId]
+    );
+
+    if (!botToken || ackRes.rows.length === 0) return;
+
+    for (const row of ackRes.rows) {
+      const refs = parseDeliveredMessageRefs(row.telegram_message_ids);
+      for (const ref of refs) {
+        if (ref.simulated) continue;
+        await editTelegramMessageSafe(
+          botToken,
+          ref.chat_id,
+          ref.message_id,
+          row.message,
           { inline_keyboard: [] }
         );
       }
@@ -2831,6 +3643,20 @@ export class TelegramNotificationService {
           };
         }
 
+        const cdmxParts = getClinicalDateParts("America/Mexico_City");
+        if (isExpiredPastDay(dateStr, cdmxParts)) {
+          const existingText = cq.message?.text
+            ? escapeHtml(cq.message.text)
+            : "Medicamentos";
+          await editCurrentMessageSafe(existingText, { inline_keyboard: [] });
+          await answerSafe("Ese recordatorio es de un día anterior y ya cerró.");
+          return {
+            ok: true,
+            action: "expired_reminder",
+            message: `Bloque ${clusterId} (${dateStr}) de dia anterior expirado.`,
+          };
+        }
+
         const { DoseClusteringService } = await import(
           "./dose-clustering.service"
         );
@@ -2840,6 +3666,31 @@ export class TelegramNotificationService {
           actorDisplay,
           { origin: "TELEGRAM" }
         );
+
+        const idempotencyKey = `CLUSTER_${clusterId}_${dateStr}`;
+
+        if (result.updatedCount === 0) {
+          const storedNotif = await query<{ message: string }>(
+            `SELECT message
+             FROM notification_queue
+             WHERE source_type = 'MEDICATION_INTAKE'
+               AND source_id = $1::uuid
+               AND idempotency_key = $2
+             LIMIT 1`,
+            [clusterId, idempotencyKey]
+          );
+          const cleanHtml =
+            storedNotif.rows[0]?.message ||
+            (cq.message?.text ? escapeHtml(cq.message.text) : "Medicamentos");
+          await editCurrentMessageSafe(cleanHtml, { inline_keyboard: [] });
+          await answerSafe("Este bloque ya estaba confirmado.");
+          return {
+            ok: true,
+            action: "ack_cluster",
+            message: `Bloque ${clusterId} (${dateStr}) ya estaba confirmado.`,
+            statusHtml: cleanHtml,
+          };
+        }
 
         await query(
           `UPDATE notification_queue
@@ -2854,7 +3705,7 @@ export class TelegramNotificationService {
              AND status != 'ACKNOWLEDGED'`,
           [
             clusterId,
-            `CLUSTER_${clusterId}_${dateStr}`,
+            idempotencyKey,
             fromId,
             data,
             `MISSED_CLUSTER_${clusterId}_${dateStr}`,
@@ -2883,7 +3734,7 @@ export class TelegramNotificationService {
            WHERE source_type = 'MEDICATION_INTAKE'
              AND source_id = $1::uuid
              AND idempotency_key = $3`,
-          [clusterId, statusHtml, `CLUSTER_${clusterId}_${dateStr}`]
+          [clusterId, statusHtml, idempotencyKey]
         );
 
         await editCurrentMessageSafe(statusHtml, { inline_keyboard: [] });
@@ -2907,6 +3758,43 @@ export class TelegramNotificationService {
           };
         }
 
+        const existingRes = await query<{
+          cluster_id: string | null;
+          date_str: string;
+          status: IntakeStatus;
+        }>(
+          `SELECT cluster_id,
+                  (scheduled_for AT TIME ZONE 'America/Mexico_City')::date::text AS date_str,
+                  status
+           FROM intake_logs
+           WHERE id = $1::uuid
+           LIMIT 1`,
+          [intakeLogId]
+        );
+        const existingLog = existingRes.rows[0];
+        if (!existingLog) {
+          await answerSafe("No se encontró ese registro de toma.");
+          return {
+            ok: true,
+            action: "ignored",
+            message: "Registro de toma no encontrado.",
+          };
+        }
+
+        const cdmxParts = getClinicalDateParts("America/Mexico_City");
+        if (isExpiredPastDay(existingLog.date_str, cdmxParts)) {
+          const existingText = cq.message?.text
+            ? escapeHtml(cq.message.text)
+            : "Medicamento";
+          await editCurrentMessageSafe(existingText, { inline_keyboard: [] });
+          await answerSafe("Ese recordatorio es de un día anterior y ya cerró.");
+          return {
+            ok: true,
+            action: "expired_reminder",
+            message: `Toma ${intakeLogId} (${existingLog.date_str}) de dia anterior expirada.`,
+          };
+        }
+
         const updateRes = await query<{
           cluster_id: string | null;
           date_str: string;
@@ -2922,55 +3810,52 @@ export class TelegramNotificationService {
         );
 
         const wasNewlyTaken = updateRes.rows.length > 0;
-        let logMeta = updateRes.rows[0];
-
-        if (!logMeta) {
-          const existingRes = await query<{
-            cluster_id: string | null;
-            date_str: string;
-          }>(
-            `SELECT cluster_id, (scheduled_for AT TIME ZONE 'America/Mexico_City')::date::text AS date_str
-             FROM intake_logs
-             WHERE id = $1::uuid
-             LIMIT 1`,
-            [intakeLogId]
-          );
-          logMeta = existingRes.rows[0];
-        }
-
-        if (!logMeta) {
-          await answerSafe("No se encontró ese registro de toma.");
-          return {
-            ok: true,
-            action: "ignored",
-            message: "Registro de toma no encontrado.",
-          };
-        }
+        const logMeta = updateRes.rows[0] ?? existingLog;
 
         if (!logMeta.cluster_id) {
+          const logKey = `LOG_${intakeLogId}_${logMeta.date_str}`;
+          let statusHtml: string;
+          if (!wasNewlyTaken) {
+            const storedNotif = await query<{ message: string }>(
+              `SELECT message FROM notification_queue WHERE idempotency_key = $1 LIMIT 1`,
+              [logKey]
+            );
+            statusHtml =
+              storedNotif.rows[0]?.message ||
+              (cq.message?.text
+                ? escapeHtml(cq.message.text)
+                : "<b>Toma confirmada</b>");
+            await editCurrentMessageSafe(statusHtml, { inline_keyboard: [] });
+            await answerSafe("Esa toma ya estaba registrada.");
+            return {
+              ok: true,
+              action: "ack_log_completed",
+              message: `Toma ${intakeLogId} ya estaba confirmada.`,
+              statusHtml,
+            };
+          }
+
           const hhmm = formatLocalHHMM();
-          const statusHtml = cq.message?.text
+          statusHtml = cq.message?.text
             ? `${escapeHtml(cq.message.text)}\n\nConfirmado a las ${hhmm}.`
             : `<b>Toma confirmada</b>\n\nConfirmado a las ${hhmm}.`;
           await query(
             `UPDATE notification_queue
              SET status = 'ACKNOWLEDGED',
                  acknowledged_at = NOW(),
-                 acknowledged_by_chat_id = $3
+                 acknowledged_by_chat_id = $3,
+                 message = CASE WHEN idempotency_key = $1 THEN $4 ELSE message END
              WHERE idempotency_key IN ($1, $2)
                AND status != 'ACKNOWLEDGED'`,
             [
-              `LOG_${intakeLogId}_${logMeta.date_str}`,
+              logKey,
               `MISSED_LOG_${intakeLogId}_${logMeta.date_str}`,
               fromId,
+              statusHtml,
             ]
           );
           await editCurrentMessageSafe(statusHtml, { inline_keyboard: [] });
-          await answerSafe(
-            wasNewlyTaken
-              ? "Toma confirmada."
-              : "Esa toma ya estaba registrada."
-          );
+          await answerSafe("Toma confirmada.");
           return {
             ok: true,
             action: "ack_log_completed",
@@ -3087,6 +3972,20 @@ export class TelegramNotificationService {
 
       if (prefix === "weight_prompt") {
         const targetChatId = cq.message?.chat?.id ?? fromId;
+        const notifId = parts[1];
+        let reminderHtml = cq.message?.text
+          ? escapeHtml(cq.message.text)
+          : "<b>Control de peso</b>";
+        if (notifId && UUID_REGEX.test(notifId)) {
+          const notifRes = await query<{ message: string }>(
+            `SELECT message FROM notification_queue WHERE id = $1::uuid LIMIT 1`,
+            [notifId]
+          );
+          if (notifRes.rows[0]?.message) {
+            reminderHtml = notifRes.rows[0].message;
+          }
+        }
+        await editCurrentMessageSafe(reminderHtml, { inline_keyboard: [] });
         await answerSafe("Escribe tu peso en el chat.");
         const prompt = await this.sendWeightPrompt(
           botToken,
@@ -3098,6 +3997,82 @@ export class TelegramNotificationService {
           action: "weight_prompt",
           message: "Prompt de peso enviado.",
           statusHtml: prompt.text,
+        };
+      }
+
+      if (prefix === "weight_confirm" && parts[1]) {
+        const parsed = parseWeightInput(parts[1]);
+        if (!parsed.ok) {
+          await editCurrentMessageSafe(WEIGHT_INVALID_TEXT, {
+            inline_keyboard: [],
+          });
+          await answerSafe("Valor de peso inválido.");
+          return {
+            ok: true,
+            action: "weight_invalid",
+            message: "Valor de peso invalido en confirmacion.",
+            statusHtml: WEIGHT_INVALID_TEXT,
+          };
+        }
+
+        const { PatientDossierService } = await import(
+          "./patient-dossier.service"
+        );
+        await PatientDossierService.upsertDailyWeight({
+          weight_kg: parsed.value,
+          recorded_by: actorDisplay,
+        });
+
+        await this.acknowledgeAndClearWeightReminders(botToken, fromId);
+
+        const formattedWeight = String(Number(parsed.value.toFixed(2)));
+        const confirmHtml = `Listo. Se registró tu peso de hoy: ${formattedWeight} kg.`;
+        await editCurrentMessageSafe(confirmHtml, { inline_keyboard: [] });
+        await answerSafe(`Peso registrado: ${formattedWeight} kg.`);
+        return {
+          ok: true,
+          action: "weight_logged",
+          message: `Peso registrado: ${formattedWeight} kg.`,
+          statusHtml: confirmHtml,
+        };
+      }
+
+      if (prefix === "weight_cancel") {
+        const cancelHtml = "Registro cancelado.";
+        await editCurrentMessageSafe(cancelHtml, { inline_keyboard: [] });
+        await answerSafe("Registro cancelado.");
+        return {
+          ok: true,
+          action: "weight_cancelled",
+          message: "Registro de peso cancelado.",
+          statusHtml: cancelHtml,
+        };
+      }
+
+      if (prefix === "restock_back") {
+        const menu = await this.buildRestockMenuPayload();
+        await editCurrentMessageSafe(
+          menu.statusHtml,
+          menu.inlineKeyboard ?? { inline_keyboard: [] }
+        );
+        await answerSafe("Elige un medicamento.");
+        return {
+          ok: true,
+          action: "restock_back",
+          message: "Regreso al menu de restock.",
+          statusHtml: menu.statusHtml,
+        };
+      }
+
+      if (prefix === "restock_cancel") {
+        const cancelHtml = "Registro de restock cancelado.";
+        await editCurrentMessageSafe(cancelHtml, { inline_keyboard: [] });
+        await answerSafe("Registro de restock cancelado.");
+        return {
+          ok: true,
+          action: "restock_cancel",
+          message: cancelHtml,
+          statusHtml: cancelHtml,
         };
       }
 
@@ -3141,7 +4116,6 @@ export class TelegramNotificationService {
           };
         }
 
-        const pkg = Math.max(1, Math.round(Number(med.units_per_package ?? 30) || 30));
         const stockText =
           med.current_stock === null
             ? "sin stock registrado"
@@ -3150,6 +4124,10 @@ export class TelegramNotificationService {
           med.days_of_supply_remaining === null
             ? "pendiente"
             : `${med.days_of_supply_remaining} días`;
+        const promptLine =
+          med.units_per_package === null
+            ? "Este medicamento aún no tiene tamaño de envase registrado. Elige cuántas unidades agregar:"
+            : "Elige cuántas unidades quieres agregar:";
 
         const statusHtml = [
           `<b>Restock: ${escapeHtml(med.name)}</b>`,
@@ -3157,10 +4135,14 @@ export class TelegramNotificationService {
           `Stock actual: ${escapeHtml(stockText)}`,
           `Cobertura estimada: ${escapeHtml(daysText)}`,
           "",
-          "Elige cuántas unidades quieres agregar:",
+          promptLine,
         ].join("\n");
 
-        const replyMarkup = this.buildRestockInlineKeyboard(med.id, pkg);
+        const replyMarkup = this.buildRestockInlineKeyboard(
+          med.id,
+          med.units_per_package,
+          { includeNavigation: true }
+        );
 
         if (cq.message?.chat?.id !== undefined && cq.message?.message_id) {
           await editCurrentMessageSafe(statusHtml, replyMarkup);
@@ -3179,6 +4161,78 @@ export class TelegramNotificationService {
           ok: true,
           action: "restock_sel",
           message: `Opciones de restock mostradas para ${med.name}.`,
+          statusHtml,
+        };
+      }
+
+      if (prefix === "restock_preview" && parts[1] && parts[2]) {
+        const medId = parts[1];
+        const qty = Number(parts[2]);
+
+        if (
+          !UUID_REGEX.test(medId) ||
+          !Number.isFinite(qty) ||
+          qty <= 0 ||
+          qty > 10000
+        ) {
+          await answerSafe("Cantidad de restock inválida.");
+          return {
+            ok: true,
+            action: "ignored",
+            message: "Parametros de preview de restock invalidos.",
+          };
+        }
+
+        const medRes = await query<{
+          id: string;
+          name: string;
+          presentation: string;
+          current_stock: number | null;
+        }>(
+          `SELECT id, name, presentation, current_stock::float8 AS current_stock
+           FROM medications
+           WHERE id = $1::uuid
+           LIMIT 1`,
+          [medId]
+        );
+        const med = medRes.rows[0];
+        if (!med) {
+          await answerSafe("Medicamento no encontrado.");
+          return {
+            ok: true,
+            action: "ignored",
+            message: "Medicamento no encontrado.",
+          };
+        }
+
+        const nuevoStock = Number(((med.current_stock ?? 0) + qty).toFixed(2));
+        const addedLabel = formatHumanDose(qty, med.presentation);
+        const statusHtml = `Vas a agregar ${escapeHtml(addedLabel)} a ${escapeHtml(med.name)}.\nStock resultante: ${nuevoStock}.\n\n¿Confirmar?`;
+        const previewMarkup: InlineKeyboardMarkup = {
+          inline_keyboard: [
+            [
+              {
+                text: "Confirmar",
+                callback_data: truncateCallbackData(`restock_add:${medId}:${qty}`),
+              },
+              {
+                text: "Cambiar",
+                callback_data: truncateCallbackData(`restock_sel:${medId}`),
+              },
+              {
+                text: "Cancelar",
+                callback_data: "restock_cancel",
+              },
+            ],
+          ],
+        };
+
+        await editCurrentMessageSafe(statusHtml, previewMarkup);
+        await answerSafe("Confirma el restock.");
+        return {
+          ok: true,
+          action: "restock_preview",
+          message: `Vista previa de restock para ${med.name} (+${qty}).`,
           statusHtml,
         };
       }
@@ -3207,6 +4261,15 @@ export class TelegramNotificationService {
             ? `tg_restock:${cq.message.chat.id}:${cq.message.message_id}:${medId}:${qty}`
             : `tg_restock_cq:${cq.id}`;
 
+        const excludeTelegramRef =
+          cq.message?.chat?.id !== undefined &&
+          cq.message?.message_id !== undefined
+            ? {
+                chat_id: cq.message.chat.id,
+                message_id: cq.message.message_id,
+              }
+            : undefined;
+
         const { DoseClusteringService } = await import(
           "./dose-clustering.service"
         );
@@ -3218,16 +4281,20 @@ export class TelegramNotificationService {
             origin: "TELEGRAM",
             role: isAdminSender ? "ADMIN" : "PATIENT",
             idempotencyKey: restockIdempKey,
+            excludeTelegramRef,
           }
         );
         safeRevalidateHome();
 
-        const statusHtml = `Listo. Se agregaron ${qty} unidades a ${escapeHtml(updatedMed.name)}. Stock actual: ${updatedMed.current_stock} unidades.`;
+        const addedLabel = formatHumanDose(qty, updatedMed.presentation);
+        const totalLabel = formatHumanDose(
+          updatedMed.current_stock ?? 0,
+          updatedMed.presentation
+        );
+        const statusHtml = `Listo. Se agregaron ${escapeHtml(addedLabel)} a ${escapeHtml(updatedMed.name)}. Stock actual: ${escapeHtml(totalLabel)}.`;
 
         await editCurrentMessageSafe(statusHtml, { inline_keyboard: [] });
-        await answerSafe(
-          `Se agregaron ${qty} unidades a ${updatedMed.name}.`
-        );
+        await answerSafe(`Se agregaron ${addedLabel} a ${updatedMed.name}.`);
         return {
           ok: true,
           action: "restock_add",
@@ -3253,9 +4320,89 @@ export class TelegramNotificationService {
           };
         }
 
+        const notifLookup = await query<{
+          id: string;
+          source_type: string;
+          source_id: string;
+          status: AlertStatus;
+          title: string;
+          message: string;
+          callback_action_payload: string | null;
+          idempotency_key: string;
+          trigger_date_local: string;
+        }>(
+          `SELECT id, source_type, source_id, status, title, message,
+                  callback_action_payload, idempotency_key,
+                  (trigger_at AT TIME ZONE 'America/Mexico_City')::date::text AS trigger_date_local
+           FROM notification_queue
+           WHERE id = $1::uuid
+           LIMIT 1`,
+          [notifId]
+        );
+        const notifRow = notifLookup.rows[0];
+        if (!notifRow) {
+          await answerSafe("Recordatorio no encontrado.");
+          return {
+            ok: true,
+            action: "ignored",
+            message: "Notificacion no encontrada.",
+          };
+        }
+
+        if (!isAdminSender && notifRow.source_type !== "MEDICATION_INTAKE") {
+          await answerSafe(
+            "Esta acción no está disponible o el recordatorio ya fue atendido."
+          );
+          return {
+            ok: true,
+            action: "unauthorized_action",
+            message: "snooze denegado para tipo de alerta no permitido.",
+          };
+        }
+
+        const baseBodyHtml =
+          notifRow.source_type === "WEEKLY_REPORT" ||
+          notifRow.source_type === "MISSED_INTAKE_ALERT" ||
+          notifRow.source_type === "PATIENT_CHANGE_ALERT" ||
+          notifRow.source_type === "WEIGHT_REMINDER" ||
+          notifRow.source_type === "RESTOCK_ALERT" ||
+          notifRow.source_type === "QUINCENA_RESTOCK_PLAN" ||
+          notifRow.source_type === "MEDICATION_INTAKE"
+            ? notifRow.message
+            : notifRow.title
+            ? `<b>${escapeHtml(notifRow.title)}</b>\n${notifRow.message}`
+            : notifRow.message;
+        const safeBaseHtml =
+          baseBodyHtml.trim() ||
+          escapeHtml(cq.message?.text ?? "Recordatorio");
+
+        if (notifRow.status === "ACKNOWLEDGED") {
+          await editCurrentMessageSafe(safeBaseHtml, { inline_keyboard: [] });
+          await answerSafe("Este recordatorio ya fue atendido.");
+          return {
+            ok: true,
+            action: "snooze_already_done",
+            message: "Recordatorio ya atendido.",
+            statusHtml: safeBaseHtml,
+          };
+        }
+
+        const cdmxParts = getClinicalDateParts("America/Mexico_City");
+        const notifDateStr = extractNotificationDateStr(notifRow);
+        if (isExpiredPastDay(notifDateStr, cdmxParts)) {
+          await editCurrentMessageSafe(safeBaseHtml, { inline_keyboard: [] });
+          await answerSafe("Ese recordatorio es de un día anterior y ya cerró.");
+          return {
+            ok: true,
+            action: "snooze_expired",
+            message: "Recordatorio de dia anterior expirado.",
+            statusHtml: safeBaseHtml,
+          };
+        }
+
         const snoozeRes = await query<{ id: string }>(
           `UPDATE notification_queue
-           SET trigger_at = NOW() + ($2 || ' minutes')::INTERVAL,
+           SET trigger_at = GREATEST(trigger_at, NOW()) + ($2 || ' minutes')::INTERVAL,
                status = 'QUEUED'
            WHERE id = $1::uuid
              AND status IN ('QUEUED', 'SENT')
@@ -3265,21 +4412,33 @@ export class TelegramNotificationService {
         );
 
         if (snoozeRes.rows.length === 0) {
-          await answerSafe(
-            "Esta acción no está disponible o el recordatorio ya fue atendido."
-          );
+          await editCurrentMessageSafe(safeBaseHtml, { inline_keyboard: [] });
+          await answerSafe("Este recordatorio ya fue atendido.");
           return {
             ok: true,
             action: "unauthorized_action",
-            message:
-              "snooze denegado o notificacion ya confirmada.",
+            message: "snooze denegado o notificacion ya confirmada.",
           };
         }
 
-        const snoozedText = cq.message?.text
-          ? `${escapeHtml(cq.message.text)}\n\nPospuesto ${mins} minutos.`
-          : `Pospuesto ${mins} minutos.`;
-        await editCurrentMessageSafe(snoozedText, { inline_keyboard: [] });
+        const snoozedText = `${safeBaseHtml}\n\nPospuesto ${mins} minutos.`;
+        const confirmCallback = truncateCallbackData(
+          notifRow.callback_action_payload || `ack_notif:${notifId}`
+        );
+        const confirmMarkup: InlineKeyboardMarkup = {
+          inline_keyboard: [
+            [
+              {
+                text:
+                  notifRow.source_type === "MEDICATION_INTAKE"
+                    ? "Confirmar"
+                    : "Entendido",
+                callback_data: confirmCallback,
+              },
+            ],
+          ],
+        };
+        await editCurrentMessageSafe(snoozedText, confirmMarkup);
         await answerSafe(`Recordatorio pospuesto ${mins} minutos.`);
         return {
           ok: true,
@@ -3355,7 +4514,7 @@ export class TelegramNotificationService {
                  acknowledged_at = NOW(),
                  acknowledged_by_chat_id = $3
              WHERE (id = $1::uuid OR callback_action_payload = $2)
-               AND ($4::boolean OR source_type IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT', 'WEIGHT_REMINDER'))
+               AND ($4::boolean OR source_type IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT', 'WEIGHT_REMINDER', 'QUINCENA_RESTOCK_PLAN'))
                AND status != 'ACKNOWLEDGED'
              RETURNING id`,
             [sourceOrId, data, fromId, isAdminSender]
@@ -3368,7 +4527,7 @@ export class TelegramNotificationService {
                  acknowledged_at = NOW(),
                  acknowledged_by_chat_id = $2
              WHERE callback_action_payload = $1
-               AND ($3::boolean OR source_type IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT', 'WEIGHT_REMINDER'))
+               AND ($3::boolean OR source_type IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT', 'WEIGHT_REMINDER', 'QUINCENA_RESTOCK_PLAN'))
                AND status != 'ACKNOWLEDGED'
              RETURNING id`,
             [data, fromId, isAdminSender]
@@ -3392,7 +4551,7 @@ export class TelegramNotificationService {
                 `SELECT id
                  FROM notification_queue
                  WHERE (id = $1::uuid OR callback_action_payload = $2)
-                   AND source_type NOT IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT', 'WEIGHT_REMINDER')
+                   AND source_type NOT IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT', 'WEIGHT_REMINDER', 'QUINCENA_RESTOCK_PLAN')
                  LIMIT 1`,
                 [sourceOrId, data]
               )
@@ -3400,7 +4559,7 @@ export class TelegramNotificationService {
                 `SELECT id
                  FROM notification_queue
                  WHERE callback_action_payload = $1
-                   AND source_type NOT IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT', 'WEIGHT_REMINDER')
+                   AND source_type NOT IN ('MEDICATION_INTAKE', 'CLINICAL_EVENT', 'WEIGHT_REMINDER', 'QUINCENA_RESTOCK_PLAN')
                  LIMIT 1`,
                 [data]
               );
@@ -3427,6 +4586,11 @@ export class TelegramNotificationService {
           );
         }
 
+        if (cq.message?.text) {
+          await editCurrentMessageSafe(escapeHtml(cq.message.text), {
+            inline_keyboard: [],
+          });
+        }
         await answerSafe("Confirmado.");
         return {
           ok: true,
@@ -3443,13 +4607,15 @@ export class TelegramNotificationService {
       };
     }
 
-    const msgText = update.message?.text?.trim() ?? "";
-    const chatId = update.message?.chat?.id;
-    const msgChatType = update.message?.chat?.type;
-    const fromId = update.message?.from?.id ?? chatId;
-    const replyToText = update.message?.reply_to_message?.text;
+    const isEditedMessage = !update.message && Boolean(update.edited_message);
+    const incomingMsg = update.message ?? update.edited_message;
+    const msgText = (incomingMsg?.text ?? incomingMsg?.caption ?? "").trim();
+    const chatId = incomingMsg?.chat?.id;
+    const msgChatType = incomingMsg?.chat?.type;
+    const fromId = incomingMsg?.from?.id ?? chatId;
+    const replyToText = incomingMsg?.reply_to_message?.text;
 
-    if (chatId !== undefined && msgText) {
+    if (incomingMsg && chatId !== undefined) {
       if (msgChatType && msgChatType !== "private") {
         return {
           ok: true,
@@ -3460,14 +4626,26 @@ export class TelegramNotificationService {
         };
       }
 
+      const normalizedCmd =
+        msgText.split(/\s+/)[0]?.split("@")[0]?.toLowerCase() ?? "";
+      const normalizedBtn = normalizeTelegramButtonText(msgText);
+
+      if (
+        isEditedMessage &&
+        normalizedCmd !== "/peso" &&
+        !isWeightPromptReply(replyToText)
+      ) {
+        return {
+          ok: true,
+          action: "noop",
+          message: "Edicion de mensaje ignorada.",
+        };
+      }
+
       const senderRec =
         fromId !== undefined
           ? await this.resolveRecipientByChat(String(fromId))
           : null;
-
-      const normalizedCmd =
-        msgText.split(/\s+/)[0]?.split("@")[0]?.toLowerCase() ?? "";
-      const normalizedBtn = normalizeTelegramButtonText(msgText);
 
       if (!senderRec) {
         const statusHtml =
@@ -3493,26 +4671,77 @@ export class TelegramNotificationService {
         ? ADMIN_PERSISTENT_KEYBOARD
         : PATIENT_PERSISTENT_KEYBOARD;
 
+      if (
+        incomingMsg.forward_date !== undefined ||
+        incomingMsg.forward_origin !== undefined
+      ) {
+        const fwdHtml =
+          "Usa los botones de abajo para consultar o registrar información.";
+        await sendTelegramMessageSafe(
+          botToken,
+          chatId,
+          fwdHtml,
+          defaultKeyboard
+        );
+        return {
+          ok: true,
+          action: "forwarded_ignored",
+          message: "Mensaje reenviado ignorado.",
+          statusHtml: fwdHtml,
+        };
+      }
+
+      if (msgText === "") {
+        const mediaHtml =
+          "Solo puedo leer mensajes escritos. Usa los botones de abajo o escribe tu respuesta.";
+        await sendTelegramMessageSafe(
+          botToken,
+          chatId,
+          mediaHtml,
+          isWeightPromptReply(replyToText)
+            ? WEIGHT_FORCE_REPLY_MARKUP
+            : defaultKeyboard
+        );
+        return {
+          ok: true,
+          action: "unsupported_media",
+          message: "Mensaje sin texto ignorado.",
+          statusHtml: mediaHtml,
+        };
+      }
+
       const patientMenuHtml = [
         "<b>Seguimiento médico</b>",
         "",
         "Usa los botones de abajo para consultar tus tomas de hoy, registrar tu peso, revisar tus citas o actualizar tu inventario.",
       ].join("\n");
 
-      const handleWeightSubmission = async (rawWeightText: string) => {
-        const parsedWeight = parseWeightInput(rawWeightText);
-        if (parsedWeight === null) {
+      const handleWeightSubmission = async (
+        rawWeightText: string,
+        fromForceReply = false
+      ) => {
+        const parsedResult = parseWeightInput(rawWeightText);
+        if (!parsedResult.ok) {
+          const replyText =
+            parsedResult.reason === "decimal_hint"
+              ? `¿Quisiste decir ${parsedResult.suggested.toFixed(1)} kg? Escríbelo con punto decimal (por ejemplo: ${parsedResult.suggested.toFixed(1)}).`
+              : fromForceReply
+              ? WEIGHT_FORCE_REPLY_INVALID_TEXT
+              : WEIGHT_INVALID_TEXT;
           await sendTelegramMessageSafe(
             botToken,
             chatId,
-            WEIGHT_INVALID_TEXT,
-            defaultKeyboard
+            replyText,
+            fromForceReply ? WEIGHT_FORCE_REPLY_MARKUP : defaultKeyboard
           );
           return {
             ok: true,
             action: "weight_invalid",
-            message: "Valor de peso invalido.",
-            statusHtml: WEIGHT_INVALID_TEXT,
+            message:
+              parsedResult.reason === "decimal_hint"
+                ? `Sugerencia de decimal enviada (${parsedResult.suggested.toFixed(1)} kg).`
+                : "Valor de peso invalido.",
+            statusHtml: replyText,
           };
         }
 
@@ -3520,21 +4749,16 @@ export class TelegramNotificationService {
           "./patient-dossier.service"
         );
         await PatientDossierService.upsertDailyWeight({
-          weight_kg: parsedWeight,
+          weight_kg: parsedResult.value,
           recorded_by: actorDisplay,
         });
 
-        await query(
-          `UPDATE notification_queue
-           SET status = 'ACKNOWLEDGED',
-               acknowledged_at = NOW(),
-               acknowledged_by_chat_id = $1
-           WHERE source_type = 'WEIGHT_REMINDER'
-             AND status = 'SENT'`,
-          [String(fromId)]
+        await this.acknowledgeAndClearWeightReminders(
+          botToken,
+          String(fromId)
         );
 
-        const formattedWeight = String(Number(parsedWeight.toFixed(2)));
+        const formattedWeight = String(Number(parsedResult.value.toFixed(2)));
         const confirmHtml = `Listo. Se registró tu peso de hoy: ${formattedWeight} kg.`;
         await sendTelegramMessageSafe(
           botToken,
@@ -3550,8 +4774,13 @@ export class TelegramNotificationService {
         };
       };
 
-      // Flujo stateless: respuesta al ForceReply de peso
-      if (isWeightPromptReply(replyToText) && !msgText.startsWith("/")) {
+      const isKnownMenuButton =
+        KNOWN_PATIENT_BUTTON_ALIASES.has(normalizedBtn) ||
+        KNOWN_ADMIN_BUTTON_ALIASES.has(normalizedBtn) ||
+        normalizedCmd.startsWith("/");
+
+      // Flujo stateless: respuesta al ForceReply de peso (los botones del menu siempre tienen prioridad)
+      if (isWeightPromptReply(replyToText) && !isKnownMenuButton) {
         const normalizedCancel = stripAccents(msgText).toLowerCase().trim();
         if (
           normalizedCancel === "cancelar" ||
@@ -3572,7 +4801,7 @@ export class TelegramNotificationService {
             statusHtml: cancelHtml,
           };
         }
-        return handleWeightSubmission(msgText);
+        return handleWeightSubmission(msgText, true);
       }
 
       if (normalizedBtn === "registrar peso" || normalizedCmd === "/peso") {
@@ -3593,10 +4822,14 @@ export class TelegramNotificationService {
             statusHtml: prompt.text,
           };
         }
-        return handleWeightSubmission(argText);
+        return handleWeightSubmission(argText, false);
       }
 
-      if (normalizedCmd === "/start" || normalizedCmd === "/menu") {
+      if (
+        normalizedCmd === "/start" ||
+        normalizedCmd === "/menu" ||
+        normalizedCmd === "/ayuda"
+      ) {
         const statusHtml = isAdminSender
           ? [
               "<b>CONSOLA ADMINISTRATIVA DE SEGUIMIENTO</b>",
@@ -3690,8 +4923,13 @@ export class TelegramNotificationService {
         };
       }
 
-      if (normalizedBtn === "tomas de hoy" || normalizedCmd === "/tomas") {
-        const todayStr = getClinicalDateParts("America/Mexico_City").dateStr;
+      if (
+        normalizedBtn === "tomas de hoy" ||
+        normalizedBtn === "tomas" ||
+        normalizedCmd === "/tomas"
+      ) {
+        const cdmxParts = getClinicalDateParts("America/Mexico_City");
+        const todayStr = cdmxParts.dateStr;
         const { DoseClusteringService } = await import(
           "./dose-clustering.service"
         );
@@ -3795,12 +5033,24 @@ export class TelegramNotificationService {
           [todayStr]
         );
 
+        const confirmedClusters = Array.from(clusterMap.values()).filter(
+          (c) =>
+            c.pendingItems.length === 0 &&
+            c.items.length > 0 &&
+            c.takenCount === c.items.length
+        );
+        const confirmedTimes = confirmedClusters.map((c) =>
+          c.anchorTime.slice(0, 5)
+        );
         const pendingClusters = Array.from(clusterMap.values()).filter(
           (c) => c.pendingItems.length > 0
         );
 
         if (pendingClusters.length === 0 && unclusteredRes.rows.length === 0) {
-          const statusHtml = "Todas tus tomas de hoy ya están confirmadas.";
+          const statusHtml =
+            confirmedTimes.length > 0
+              ? `Todas tus tomas de hoy ya están confirmadas (${confirmedTimes.join(", ")}).`
+              : "Todas tus tomas de hoy ya están confirmadas.";
           await sendTelegramMessageSafe(
             botToken,
             chatId,
@@ -3817,6 +5067,19 @@ export class TelegramNotificationService {
 
         const blocksHtml: string[] = [];
         let simOffset = 0;
+
+        if (confirmedTimes.length > 0) {
+          const summaryHtml = `<b>Tomas de hoy</b>\n\nYa confirmadas: ${confirmedTimes.join(", ")}`;
+          await sendTelegramMessageSafe(
+            botToken,
+            chatId,
+            summaryHtml,
+            defaultKeyboard,
+            simOffset
+          );
+          simOffset += 1;
+          blocksHtml.push(summaryHtml);
+        }
 
         if (unclusteredRes.rows.length > 0) {
           const dedicatedHtml = this.formatClusterStateHtml(
@@ -3872,6 +5135,9 @@ export class TelegramNotificationService {
             `ack_cluster:${cluster.clusterId}:${todayStr}`
           );
           const triggerLocalStr = `${todayStr} ${cluster.anchorTime}`;
+          const [hhStr, mmStr] = cluster.anchorTime.split(":");
+          const anchorMinutes = Number(hhStr) * 60 + Number(mmStr || 0);
+          const isFutureBlock = anchorMinutes > cdmxParts.totalMinutes;
 
           let replyMarkup: InlineKeyboardMarkup | undefined;
 
@@ -3886,12 +5152,20 @@ export class TelegramNotificationService {
                ) VALUES (
                  'MEDICATION_INTAKE', $1::uuid, 'EXACT_TIME',
                  (($2::text)::timestamp AT TIME ZONE 'America/Mexico_City'),
-                 'SENT', $3, $4, $5, $6
+                 CASE
+                   WHEN (($2::text)::timestamp AT TIME ZONE 'America/Mexico_City') <= NOW() THEN 'SENT'::alert_status
+                   ELSE 'QUEUED'::alert_status
+                 END,
+                 $3, $4, $5, $6
                )
                ON CONFLICT (idempotency_key) DO UPDATE
                SET message = EXCLUDED.message,
                    status = CASE
-                     WHEN notification_queue.status = 'ACKNOWLEDGED' THEN 'SENT'
+                     WHEN notification_queue.status = 'ACKNOWLEDGED'
+                       THEN CASE
+                         WHEN EXCLUDED.trigger_at <= NOW() THEN 'SENT'::alert_status
+                         ELSE 'QUEUED'::alert_status
+                       END
                      ELSE notification_queue.status
                    END
                RETURNING id, telegram_message_ids`,
@@ -3907,7 +5181,7 @@ export class TelegramNotificationService {
 
             const notifRow = upsertRes.rows[0];
             replyMarkup = this.buildClusterInlineKeyboard(
-              notifRow.id,
+              isFutureBlock ? null : notifRow.id,
               cluster.clusterId,
               todayStr,
               cluster.pendingItems
@@ -3951,76 +5225,34 @@ export class TelegramNotificationService {
         };
       }
 
-      if (normalizedBtn === "registrar restock" || normalizedCmd === "/restock") {
-        const medsRes = await query<{
-          id: string;
-          name: string;
-          presentation: string;
-          current_stock: number | null;
-          days_of_supply_remaining: number | null;
-        }>(
-          `SELECT
-             id,
-             name,
-             presentation,
-             current_stock::float8 AS current_stock,
-             days_of_supply_remaining::float8 AS days_of_supply_remaining
-           FROM medications
-           WHERE is_active = TRUE
-           ORDER BY days_of_supply_remaining ASC NULLS FIRST, name ASC`
-        );
-
-        if (medsRes.rows.length === 0) {
-          const statusHtml = "No hay medicamentos activos registrados.";
-          await sendTelegramMessageSafe(
-            botToken,
-            chatId,
-            statusHtml,
-            defaultKeyboard
-          );
-          return {
-            ok: true,
-            action: "restock_menu",
-            message: statusHtml,
-            statusHtml,
-          };
-        }
-
-        const lines = [
-          "<b>Registrar restock</b>",
-          "",
-          "Elige el medicamento al que deseas agregar unidades:",
-        ];
-        const statusHtml = lines.join("\n");
-
-        const inlineKeyboard: InlineKeyboardMarkup = {
-          inline_keyboard: medsRes.rows.map((m) => [
-            {
-              text:
-                m.current_stock === null
-                  ? `${m.name.slice(0, 26)} (sin stock)`
-                  : `${m.name.slice(0, 26)} (${m.current_stock} u.)`,
-              callback_data: truncateCallbackData(`restock_sel:${m.id}`),
-            },
-          ]),
-        };
-
+      if (
+        normalizedBtn === "registrar restock" ||
+        normalizedBtn === "restock" ||
+        normalizedCmd === "/restock"
+      ) {
+        const menu = await this.buildRestockMenuPayload();
         await sendTelegramMessageSafe(
           botToken,
           chatId,
-          statusHtml,
-          inlineKeyboard
+          menu.statusHtml,
+          menu.hasMeds ? menu.inlineKeyboard : defaultKeyboard
         );
 
         return {
           ok: true,
           action: "restock_menu",
-          message: `Menú de restock enviado (${medsRes.rows.length} medicamentos).`,
-          statusHtml,
+          message: menu.hasMeds
+            ? `Menú de restock enviado (${menu.inlineKeyboard!.inline_keyboard.length - 1} medicamentos).`
+            : menu.statusHtml,
+          statusHtml: menu.statusHtml,
         };
       }
 
-      if (normalizedBtn === "proximas citas" || normalizedCmd === "/citas") {
+      if (
+        normalizedBtn === "proximas citas" ||
+        normalizedBtn === "citas" ||
+        normalizedCmd === "/citas"
+      ) {
         type CitaRow = {
           id: string;
           title: string;
@@ -4049,7 +5281,7 @@ export class TelegramNotificationService {
         );
 
         const formatEventLines = (evt: CitaRow): string[] => {
-          const dt = evt.event_datetime_local;
+          const dt = formatDateReadable(evt.event_datetime_local);
           const spec = evt.specialist_or_center
             ? ` (${escapeHtml(evt.specialist_or_center)})`
             : "";
@@ -4110,9 +5342,9 @@ export class TelegramNotificationService {
 
       if (
         normalizedBtn === "estado de inventario" ||
+        normalizedBtn === "inventario" ||
         normalizedBtn === "estado general" ||
-        normalizedCmd === "/estado" ||
-        msgText.startsWith("/estado")
+        normalizedCmd === "/estado"
       ) {
         const statusHtml = await this.generateEstadoHtml(!isAdminSender);
         await sendTelegramMessageSafe(
@@ -4127,6 +5359,79 @@ export class TelegramNotificationService {
           message: "Resumen de estado enviado.",
           statusHtml,
         };
+      }
+
+      if (
+        normalizedBtn === "plan de compras" ||
+        normalizedBtn === "plan" ||
+        normalizedBtn === "compras" ||
+        normalizedCmd === "/plan"
+      ) {
+        const statusHtml = await this.generatePatientRestockPlanHtml(2);
+        await sendTelegramMessageSafe(
+          botToken,
+          chatId,
+          statusHtml,
+          defaultKeyboard
+        );
+        return {
+          ok: true,
+          action: "plan_compras",
+          message: "Plan de compras quincenal enviado.",
+          statusHtml,
+        };
+      }
+
+      if (!isKnownMenuButton) {
+        const looseWeight = parseWeightInput(msgText);
+        if (looseWeight.ok) {
+          if (looseWeight.hasExplicitUnit) {
+            return handleWeightSubmission(msgText, false);
+          }
+          const val = String(Number(looseWeight.value.toFixed(2)));
+          const confirmPrompt = `¿Quieres registrar ${val} kg como tu peso de hoy?`;
+          const confirmMarkup: InlineKeyboardMarkup = {
+            inline_keyboard: [
+              [
+                {
+                  text: `Confirmar (${val} kg)`,
+                  callback_data: truncateCallbackData(`weight_confirm:${val}`),
+                },
+                {
+                  text: "Cancelar",
+                  callback_data: "weight_cancel",
+                },
+              ],
+            ],
+          };
+          await sendTelegramMessageSafe(
+            botToken,
+            chatId,
+            confirmPrompt,
+            confirmMarkup
+          );
+          return {
+            ok: true,
+            action: "weight_confirm_prompt",
+            message: `Confirmacion de peso solicitada (${val} kg).`,
+            statusHtml: confirmPrompt,
+          };
+        }
+        if (looseWeight.reason === "decimal_hint") {
+          const hintHtml = `¿Quisiste decir ${looseWeight.suggested.toFixed(1)} kg? Escríbelo con punto decimal (por ejemplo: ${looseWeight.suggested.toFixed(1)}).`;
+          await sendTelegramMessageSafe(
+            botToken,
+            chatId,
+            hintHtml,
+            defaultKeyboard
+          );
+          return {
+            ok: true,
+            action: "weight_invalid",
+            message: `Sugerencia de decimal enviada (${looseWeight.suggested.toFixed(1)} kg).`,
+            statusHtml: hintHtml,
+          };
+        }
       }
 
       const unknownHtml =
@@ -4182,7 +5487,7 @@ export class TelegramNotificationService {
         roleClean,
         input.telegram_chat_id.trim(),
         input.receive_med_reminders ?? !isAdmin,
-        input.receive_restock_alerts ?? isAdmin,
+        input.receive_restock_alerts ?? true,
         input.receive_event_reminders ?? true,
         input.receive_topic_reminders ?? isAdmin,
         input.receive_missed_block_alerts ?? isAdmin,
@@ -4241,7 +5546,7 @@ export class TelegramNotificationService {
            role = $3,
            telegram_chat_id = $4,
            receive_med_reminders = COALESCE($5, receive_med_reminders),
-           receive_restock_alerts = CASE WHEN $12 THEN COALESCE($6, receive_restock_alerts) ELSE FALSE END,
+           receive_restock_alerts = COALESCE($6, receive_restock_alerts),
            receive_event_reminders = COALESCE($7, receive_event_reminders),
            receive_topic_reminders = CASE WHEN $12 THEN COALESCE($8, receive_topic_reminders) ELSE FALSE END,
            receive_missed_block_alerts = CASE WHEN $12 THEN COALESCE($9, receive_missed_block_alerts) ELSE FALSE END,

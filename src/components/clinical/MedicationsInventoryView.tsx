@@ -58,6 +58,7 @@ export interface SaveMedicationPayload {
   units_per_package: number | null;
   package_price: number | null;
   dose_amount: number;
+  alternate_dose_amount: number | null;
   current_stock: number | null;
   frequency_type: MedFrequencyType;
   frequency_value: number;
@@ -199,6 +200,7 @@ export function MedicationsInventoryView({
   const [medIngredient, setMedIngredient] = useState("");
   const [medPresentation, setMedPresentation] = useState("Tabletas");
   const [medDose, setMedDose] = useState("1");
+  const [medAltDose, setMedAltDose] = useState("");
   const [medFreqType, setMedFreqType] = useState<MedFrequencyType>("DAILY_SLOTS");
   const [medFreqVal, setMedFreqVal] = useState("1");
   const [medTolerance, setMedTolerance] = useState("45");
@@ -314,13 +316,18 @@ export function MedicationsInventoryView({
       parsedDose.ok && parsedDose.value !== null && parsedDose.value > 0
         ? parsedDose.value
         : 1;
+    const parsedAltDose = parseOptionalNumber(medAltDose);
+    const altDoseNum =
+      parsedAltDose.ok && parsedAltDose.value !== null && parsedAltDose.value > 0
+        ? parsedAltDose.value
+        : null;
     const freqNum = Math.max(1, Number.parseInt(medFreqVal || "1", 10) || 1);
     const daysArg =
       medFreqType === "DAILY_SLOTS" || medFreqType === "FIXED_HOURS"
         ? medActiveDays
         : null;
-    return calculateEffectiveDailyRate(doseNum, medFreqType, freqNum, daysArg);
-  }, [medDose, medFreqType, medFreqVal, medActiveDays]);
+    return calculateEffectiveDailyRate(doseNum, medFreqType, freqNum, daysArg, altDoseNum);
+  }, [medDose, medAltDose, medFreqType, medFreqVal, medActiveDays]);
 
   const previewSupplyDays = useMemo(() => {
     const parsedStock = parseOptionalNumber(medStock);
@@ -336,6 +343,7 @@ export function MedicationsInventoryView({
     setMedIngredient("");
     setMedPresentation("Tabletas");
     setMedDose("1");
+    setMedAltDose("");
     setMedFreqType("DAILY_SLOTS");
     setMedFreqVal("1");
     setMedTolerance("45");
@@ -362,6 +370,9 @@ export function MedicationsInventoryView({
     setMedIngredient(med.active_ingredient ?? "");
     setMedPresentation(med.presentation);
     setMedDose(String(med.dose_amount));
+    setMedAltDose(
+      med.alternate_dose_amount === null ? "" : String(med.alternate_dose_amount)
+    );
     setMedFreqType(med.frequency_type);
     setMedFreqVal(String(med.frequency_value));
     setMedTolerance(String(med.tolerance_window_mins));
@@ -464,6 +475,16 @@ export function MedicationsInventoryView({
       return;
     }
 
+    const parsedAltDose = parseOptionalNumber(medAltDose);
+    if (!parsedAltDose.ok) {
+      setMedFormError("La dosis de dia alterno no tiene un formato numerico valido.");
+      return;
+    }
+    if (parsedAltDose.value !== null && parsedAltDose.value <= 0) {
+      setMedFormError("La dosis de dia alterno debe ser un numero valido mayor a 0.");
+      return;
+    }
+
     const parsedFreqVal = Number.parseInt(medFreqVal, 10);
     if (!Number.isFinite(parsedFreqVal) || parsedFreqVal <= 0) {
       setMedFormError("La frecuencia debe ser un numero entero positivo.");
@@ -520,6 +541,7 @@ export function MedicationsInventoryView({
       units_per_package: parsedUnitsPkg.value,
       package_price: parsedPrice.value,
       dose_amount: parsedDose.value,
+      alternate_dose_amount: parsedAltDose.value,
       current_stock: parsedStock.value,
       frequency_type: medFreqType,
       frequency_value: parsedFreqVal,
@@ -527,7 +549,9 @@ export function MedicationsInventoryView({
       intake_rule: medRule,
       active_days: isDailyOrFixed ? normalizeActiveDays(medActiveDays) : null,
       schedule_start_date: isDailyOrFixed
-        ? null
+        ? parsedAltDose.value !== null
+          ? medScheduleStart.trim() || null
+          : null
         : medScheduleStart.trim() || null,
       event_linked_only: medEventLinkedOnly,
       preferred_pharmacy: medPharmacy.trim() || null,
@@ -900,7 +924,10 @@ export function MedicationsInventoryView({
                         ? `${med.active_ingredient} | `
                         : ""}
                       <span className="font-semibold text-[#0F172A]">
-                        Dosis: {med.dose_amount} {med.presentation}
+                        Dosis:{" "}
+                        {med.alternate_dose_amount !== null
+                          ? `${med.dose_amount} / ${med.alternate_dose_amount} ${med.presentation} (alternada)`
+                          : `${med.dose_amount} ${med.presentation}`}
                       </span>{" "}
                       | {FREQUENCY_TYPE_LABEL[med.frequency_type]}:{" "}
                       <span className="font-mono font-semibold text-[#0F172A]">
@@ -1246,6 +1273,8 @@ export function MedicationsInventoryView({
               />
               <datalist id="med-presentation-options">
                 <option value="Tabletas" />
+                <option value="Cápsula" />
+                <option value="Cápsula blanda" />
                 <option value="Capsulas" />
                 <option value="Comprimidos" />
                 <option value="Ampolleta / Inyeccion" />
@@ -1272,6 +1301,28 @@ export function MedicationsInventoryView({
                 onChange={(e) => setMedDose(e.target.value)}
                 className="clinical-input w-full border border-[#CBD5E1] px-3 font-mono text-[14px]"
               />
+            </div>
+
+            <div>
+              <label
+                htmlFor="med-alt-dose"
+                className="block text-[13px] font-semibold text-[#0F172A] mb-1"
+              >
+                Dosis dia alterno (opcional)
+              </label>
+              <input
+                id="med-alt-dose"
+                type="number"
+                step="any"
+                min="0.01"
+                value={medAltDose}
+                onChange={(e) => setMedAltDose(e.target.value)}
+                placeholder="Ej. 1"
+                className="clinical-input w-full border border-[#CBD5E1] px-3 font-mono text-[14px]"
+              />
+              <p className="mt-1 text-[11px] text-[#64748B]">
+                Solo si alterna dosis un dia si y otro no
+              </p>
             </div>
 
             <div>

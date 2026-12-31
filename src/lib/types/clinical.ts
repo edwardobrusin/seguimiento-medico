@@ -83,6 +83,7 @@ export interface Medication {
   units_per_package: number | null;
   package_price: number | null;
   dose_amount: number;
+  alternate_dose_amount: number | null;
   current_stock: number | null;
   frequency_type: MedFrequencyType;
   frequency_value: number;
@@ -118,6 +119,7 @@ export interface MedicationVersionSnapshotData {
   units_per_package: number | null;
   package_price: number | null;
   dose_amount: number;
+  alternate_dose_amount: number | null;
   current_stock: number | null;
   frequency_type: MedFrequencyType;
   frequency_value: number;

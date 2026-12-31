@@ -4,6 +4,7 @@ import {
   calculateEffectiveDailyRate,
   isDateActiveForMedication,
   normalizeActiveDays,
+  resolveDoseForDate,
 } from "@/lib/periodicity";
 import { escapeHtml, getClinicalDateParts } from "@/lib/utils";
 import type {
@@ -29,6 +30,7 @@ export interface CreateMedicationInput {
   units_per_package?: number | null;
   package_price?: number | null;
   dose_amount: number;
+  alternate_dose_amount?: number | null;
   current_stock?: number | null;
   frequency_type: MedFrequencyType;
   frequency_value: number;
@@ -54,6 +56,7 @@ export interface RestockOptions {
   payment_method?: string | null;
   log_expense?: boolean;
   idempotencyKey?: string;
+  excludeTelegramRef?: { chat_id: string | number; message_id: number };
 }
 
 interface ClusterRow {
@@ -68,6 +71,7 @@ const MEDICATION_RETURNING = `
   units_per_package::float8 AS units_per_package,
   package_price::float8 AS package_price,
   dose_amount::float8 AS dose_amount,
+  alternate_dose_amount::float8 AS alternate_dose_amount,
   current_stock::float8 AS current_stock,
   schedule_start_date::text AS schedule_start_date,
   daily_consumption_rate::float8 AS daily_consumption_rate,
@@ -196,6 +200,12 @@ export class DoseClusteringService {
     }
 
     const todayStr = getClinicalDateParts("America/Mexico_City").dateStr;
+    const stockRounded = Math.round(med.current_stock);
+    const daysNum = Number(med.days_of_supply_remaining);
+    const daysText =
+      daysNum < 2
+        ? `${Number.isInteger(Number(daysNum.toFixed(1))) ? Math.round(daysNum) : daysNum.toFixed(1)} ${Number(daysNum.toFixed(1)) === 1 ? "día" : "días"}`
+        : `${Math.round(daysNum)} ${Math.round(daysNum) === 1 ? "día" : "días"}`;
     await executor.query(
       `INSERT INTO notification_queue (
          source_type, source_id, stage, trigger_at, title, message, callback_action_payload, idempotency_key
@@ -205,8 +215,8 @@ export class DoseClusteringService {
        ) ON CONFLICT (idempotency_key) DO NOTHING`,
       [
         med.id,
-        `[ALERTA DE RESTOCK CRITICO] ${med.name}`,
-        `Inventario actual: ${med.current_stock} (${escapeHtml(med.presentation)}). Cobertura estimada: ${med.days_of_supply_remaining} dias. Se requiere reabastecimiento inmediato.`,
+        `Medicamento por agotarse: ${med.name}`,
+        `<b>Medicamento por agotarse</b>\n\n<b>${escapeHtml(med.name)}</b>: quedan ${stockRounded} (${escapeHtml(med.presentation)}, ${daysText}, prioridad crítica).\nPuedes registrar la compra cuando lo tengas listo.`,
         `ack_restock:${med.id}`,
         `RESTOCK_${med.id}_${todayStr}`,
       ]
@@ -218,13 +228,15 @@ export class DoseClusteringService {
     doseAmount: number,
     frequencyType: MedFrequencyType,
     frequencyValue: number,
-    activeDays?: number[] | null
+    activeDays?: number[] | null,
+    alternateDoseAmount?: number | null
   ): number {
     return calculateEffectiveDailyRate(
       doseAmount,
       frequencyType,
       frequencyValue,
-      activeDays
+      activeDays,
+      alternateDoseAmount
     );
   }
 
@@ -263,13 +275,24 @@ export class DoseClusteringService {
   ): Promise<Medication> {
     const ctx = resolveContext(actorOrCtx);
     const activeDays = normalizeActiveDays(input.active_days);
-    const scheduleStartDate = input.schedule_start_date?.trim() || null;
+    const alternateDoseAmount =
+      input.alternate_dose_amount !== undefined &&
+      input.alternate_dose_amount !== null &&
+      input.alternate_dose_amount > 0
+        ? input.alternate_dose_amount
+        : null;
+    const scheduleStartDate =
+      input.schedule_start_date?.trim() ||
+      (alternateDoseAmount !== null
+        ? getClinicalDateParts("America/Mexico_City").dateStr
+        : null);
 
     const dailyRate = this.calculateDailyConsumptionRate(
       input.dose_amount,
       input.frequency_type,
       input.frequency_value,
-      activeDays
+      activeDays,
+      alternateDoseAmount
     );
 
     const unitsPerPkg =
@@ -329,6 +352,7 @@ export class DoseClusteringService {
                    units_per_package = $5,
                    package_price = $6,
                    dose_amount = $7,
+                   alternate_dose_amount = $21,
                    current_stock = $8,
                    frequency_type = $9::med_frequency_type,
                    frequency_value = $10,
@@ -347,13 +371,13 @@ export class DoseClusteringService {
                RETURNING ${MEDICATION_RETURNING}`
             : `INSERT INTO medications (
                  name, active_ingredient, presentation, units_per_package, package_price,
-                 dose_amount, current_stock, frequency_type, frequency_value,
+                 dose_amount, alternate_dose_amount, current_stock, frequency_type, frequency_value,
                  tolerance_window_mins, intake_rule, active_days, schedule_start_date,
                  daily_consumption_rate, preferred_pharmacy, purchase_priority,
                  safety_buffer_days, clinical_notes
                ) VALUES (
                  $1, $2, $3, $4, $5,
-                 $6, $7, $8::med_frequency_type, $9,
+                 $6, $19, $7, $8::med_frequency_type, $9,
                  $10, $11::intake_constraint, $12::jsonb, $13::date,
                  $14, $15, $16,
                  $17, $18
@@ -381,6 +405,7 @@ export class DoseClusteringService {
                 safetyBufferDays,
                 input.clinical_notes?.trim() || null,
                 ctx.role === "ADMIN",
+                alternateDoseAmount,
               ]
             : [
                 input.name.trim(),
@@ -401,6 +426,7 @@ export class DoseClusteringService {
                 purchasePriority,
                 safetyBufferDays,
                 input.clinical_notes?.trim() || null,
+                alternateDoseAmount,
               ]
         );
 
@@ -716,6 +742,7 @@ export class DoseClusteringService {
       cluster_id: string | null;
       effective_clustered_time: string;
       dose_amount: number;
+      alternate_dose_amount: number | null;
       frequency_type: MedFrequencyType;
       frequency_value: number;
       active_days: unknown;
@@ -729,11 +756,12 @@ export class DoseClusteringService {
          ms.cluster_id,
          ms.effective_clustered_time::text AS effective_clustered_time,
          m.dose_amount::float8 AS dose_amount,
+         m.alternate_dose_amount::float8 AS alternate_dose_amount,
          m.frequency_type,
          m.frequency_value,
          m.active_days,
          m.schedule_start_date::text AS schedule_start_date,
-         (m.created_at AT TIME ZONE 'America/Mexico_City')::date::text AS created_date,
+         TO_CHAR(m.created_at AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD') AS created_date,
          EXISTS (
            SELECT 1 FROM clinical_events ce
            WHERE ce.medication_id = m.id AND ce.is_completed = FALSE
@@ -780,7 +808,17 @@ export class DoseClusteringService {
       clusterIds.push(row.cluster_id);
       localTimestamps.push(`${dateStr} ${row.effective_clustered_time}`);
       dateLocalArr.push(dateStr);
-      doseAmounts.push(row.dose_amount);
+      doseAmounts.push(
+        resolveDoseForDate(
+          {
+            doseAmount: row.dose_amount,
+            alternateDoseAmount: row.alternate_dose_amount,
+            scheduleStartDate: row.schedule_start_date,
+            createdDate: row.created_date,
+          },
+          dateStr
+        )
+      );
     }
 
     let createdLogs = 0;
@@ -1400,7 +1438,7 @@ export class DoseClusteringService {
       };
     });
 
-    if (options?.origin !== "TELEGRAM" && sentNotifications.length > 0) {
+    if (sentNotifications.length > 0) {
       const { TelegramNotificationService } = await import(
         "./telegram-notification.service"
       );
@@ -1412,7 +1450,11 @@ export class DoseClusteringService {
           current_stock: med.current_stock ?? 0,
           days_of_supply_remaining: med.days_of_supply_remaining ?? 0,
         },
-        sentNotifications
+        sentNotifications,
+        {
+          excludeRef: options?.excludeTelegramRef,
+          origin: options?.origin ?? "WEB",
+        }
       );
     }
 

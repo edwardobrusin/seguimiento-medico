@@ -918,6 +918,7 @@ export function TelegramConfigView({
             ["/restock", "Registrar restock"],
             ["/citas", "Próximas citas"],
             ["/estado", "Estado de inventario"],
+            ["/plan", "Plan de compras"],
             ["/reporte", "Reporte semanal (Solo Admin)"],
             ["/cambios", "Cambios recientes (Solo Admin)"],
           ].map(([cmd, label]) => (

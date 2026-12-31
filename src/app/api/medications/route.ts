@@ -23,6 +23,7 @@ const medPayloadFields = {
   units_per_package: optionalNullableNumber(z.number().positive()),
   package_price: optionalNullableNumber(z.number().min(0)),
   dose_amount: z.coerce.number().positive(),
+  alternate_dose_amount: optionalNullableNumber(z.number().positive()),
   current_stock: optionalNullableNumber(z.number().min(0)),
   frequency_type: z.enum([
     "FIXED_HOURS",
@@ -172,6 +173,7 @@ export async function POST(req: Request) {
           units_per_package: parsed.units_per_package ?? null,
           package_price: parsed.package_price ?? null,
           dose_amount: parsed.dose_amount,
+          alternate_dose_amount: parsed.alternate_dose_amount ?? null,
           current_stock: parsed.current_stock ?? null,
           frequency_type: parsed.frequency_type,
           frequency_value: parsed.frequency_value,

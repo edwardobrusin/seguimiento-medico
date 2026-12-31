@@ -99,24 +99,28 @@ const telegramUserSchema = z.object({
   username: z.string().optional(),
 });
 
+const telegramMessageSchema = z.object({
+  message_id: z.number().optional(),
+  from: telegramUserSchema.optional(),
+  chat: telegramChatSchema,
+  text: z.string().optional(),
+  caption: z.string().optional(),
+  forward_date: z.number().optional(),
+  forward_origin: z.unknown().optional(),
+  reply_to_message: z
+    .object({
+      message_id: z.number().optional(),
+      text: z.string().optional(),
+    })
+    .passthrough()
+    .optional(),
+});
+
 export const telegramWebhookSchema = z
   .object({
     update_id: z.number().optional(),
-    message: z
-      .object({
-        message_id: z.number().optional(),
-        from: telegramUserSchema.optional(),
-        chat: telegramChatSchema,
-        text: z.string().optional(),
-        reply_to_message: z
-          .object({
-            message_id: z.number().optional(),
-            text: z.string().optional(),
-          })
-          .passthrough()
-          .optional(),
-      })
-      .optional(),
+    message: telegramMessageSchema.optional(),
+    edited_message: telegramMessageSchema.optional(),
     callback_query: z
       .object({
         id: z.string().min(1),

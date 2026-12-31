@@ -157,7 +157,24 @@ export function inferQuincenaLabel(isoDate: string): string {
   return d <= 15 ? `Q1 ${monthLabel} ${y}` : `Q2 ${monthLabel} ${y}`;
 }
 
-function generatePaydayBuckets(
+export function getNextPaydayInfo(
+  settings: Partial<FinancialSettings> | null | undefined,
+  todayStr: string
+): { nextPayDate: string; daysUntilPayday: number } | null {
+  const effectiveSettings: FinancialSettings = {
+    ...DEFAULT_FINANCIAL_SETTINGS,
+    ...(settings ?? {}),
+  };
+  const buckets = generatePaydayBuckets(effectiveSettings, todayStr);
+  const nextPayDate = buckets[0]?.pay_date;
+  if (!nextPayDate) return null;
+  return {
+    nextPayDate,
+    daysUntilPayday: diffDaysIso(todayStr, nextPayDate),
+  };
+}
+
+export function generatePaydayBuckets(
   settings: FinancialSettings,
   refIsoDate: string
 ): QuincenaPlanBucket[] {

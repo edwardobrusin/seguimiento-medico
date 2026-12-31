@@ -30,12 +30,13 @@ import {
   calculateEffectiveDailyRate,
   formatActiveDaysLabel,
   isDateActiveForMedication,
+  resolveDoseForDate,
 } from "../src/lib/periodicity";
 import { AuthService } from "../src/lib/services/auth.service";
 import { ClinicalEventsService } from "../src/lib/services/clinical-events.service";
 import { getCommandCenterSnapshot } from "../src/lib/services/command-center.service";
 import { DoseClusteringService } from "../src/lib/services/dose-clustering.service";
-import { FinancialPlannerService } from "../src/lib/services/financial-planner.service";
+import { FinancialPlannerService, getNextPaydayInfo } from "../src/lib/services/financial-planner.service";
 import { FollowUpTopicsService } from "../src/lib/services/follow-up-topics.service";
 import { MedicationVersionService } from "../src/lib/services/medication-version.service";
 import { PatientDossierService } from "../src/lib/services/patient-dossier.service";
@@ -43,9 +44,13 @@ import {
   ADMIN_PERSISTENT_KEYBOARD,
   PATIENT_PERSISTENT_KEYBOARD,
   TelegramNotificationService,
+  WEIGHT_FORCE_REPLY_INVALID_TEXT,
   WEIGHT_PROMPT_TEXT,
+  clampTelegramHtml,
+  classifySupplyPriority,
   formatHumanDose,
   formatIntakeRuleSuffix,
+  parseWeightInput,
   recipientMatchesSourceType,
 } from "../src/lib/services/telegram-notification.service";
 import type { Medication } from "../src/lib/types/clinical";
@@ -91,8 +96,8 @@ async function runVerification() {
   console.log("\n[T1] Verificando seed clinico inicial...");
   const adminSnap = await getCommandCenterSnapshot("2026-11-19", "ADMIN");
   assert(
-    adminSnap.medications.length === 7,
-    `Esperaba 7 medicamentos iniciales, obtuvo ${adminSnap.medications.length}`
+    adminSnap.medications.length === 8,
+    `Esperaba 8 medicamentos iniciales, obtuvo ${adminSnap.medications.length}`
   );
   assert(
     adminSnap.clusters.filter((c) => c.is_active).length === 3,
@@ -106,8 +111,12 @@ async function runVerification() {
     rolet.current_stock === null && rolet.package_price === null,
     "Rolet Sup debe iniciar con stock y precio diferibles (null)"
   );
+  assert(
+    adminSnap.medications.some((m) => m.name.toLowerCase() === "complejo b"),
+    "Complejo B debe existir en el catalogo inicial"
+  );
   console.log(
-    "  OK: 7 medicamentos reales, 3 bloques activos (08:00/15:00/21:00) y campos diferibles."
+    "  OK: 8 medicamentos reales (incluye Complejo B y Omega 3 alternado), 3 bloques activos (08:00/15:00/21:00) y campos diferibles."
   );
 
   // T2: Datos clinicos reales solicitados (Valproato 08/15/21h, Leflunomida Lu-Vi, Fluanxol 27-nov-2026 oficial)
@@ -463,6 +472,7 @@ async function runVerification() {
     units_per_package: 30,
     package_price: 600,
     dose_amount: 1,
+    alternate_dose_amount: null,
     current_stock: 5,
     frequency_type: "DAILY_SLOTS",
     frequency_value: 1,
@@ -1155,7 +1165,7 @@ async function runVerification() {
       role: "PATIENT",
       telegram_chat_id: singleChatId,
       receive_med_reminders: true,
-      receive_restock_alerts: true, // debe forzarse a FALSE en DB por ser PATIENT
+      receive_restock_alerts: true, // Fase 3: editable y permitido para PATIENT
       receive_event_reminders: true,
       receive_topic_reminders: true,
       receive_missed_block_alerts: true,
@@ -1166,9 +1176,12 @@ async function runVerification() {
   );
   assert(
     switchedToPatient.role === "PATIENT" &&
-      switchedToPatient.receive_restock_alerts === false &&
-      switchedToPatient.receive_weekly_report === false,
-    "Al cambiar a PATIENT, permisos admin-only deben limpiarse en DB"
+      switchedToPatient.receive_restock_alerts === true &&
+      switchedToPatient.receive_topic_reminders === false &&
+      switchedToPatient.receive_missed_block_alerts === false &&
+      switchedToPatient.receive_weekly_report === false &&
+      switchedToPatient.receive_change_alerts === false,
+    "Al cambiar a PATIENT, receive_restock_alerts debe seguir editable y permisos admin-only deben limpiarse en DB"
   );
   const startAsPatient = await TelegramNotificationService.handleWebhookUpdate(
     {
@@ -1972,10 +1985,10 @@ async function runVerification() {
   );
   const estadoHtml = await TelegramNotificationService.generateEstadoHtml();
   assert(
-    (citasRes.statusHtml ?? "").includes("2027-01-20 10:00") &&
-      !(citasRes.statusHtml ?? "").includes("2027-01-20 16:00") &&
+    (citasRes.statusHtml ?? "").includes("20 ene 2027, 10:00") &&
+      !(citasRes.statusHtml ?? "").includes("20 ene 2027, 16:00") &&
       estadoHtml.includes("2027-01-20 10:00"),
-    "T18-TZ: /citas y /estado deben mostrar 2027-01-20 10:00 (CDMX) y no 16:00 (UTC)"
+    "T18-TZ: /citas y /estado deben mostrar 20 ene 2027, 10:00 (CDMX) y no 16:00 (UTC)"
   );
   await ClinicalEventsService.deleteClinicalEvent(tzEvt.id);
   console.log(
@@ -2359,13 +2372,31 @@ async function runVerification() {
      SET status = 'ACKNOWLEDGED', acknowledged_at = NOW()
      WHERE trigger_at <= NOW() AND status = 'QUEUED'`
   );
-  // Marcar tambien alertas atrasadas potenciales de hoy como ya creadas para evaluar modo 100% ocioso
+  // Marcar tambien alertas atrasadas potenciales de hoy y plan pre-quincena como ya creados para evaluar modo 100% ocioso
   await PatientDossierService.upsertDailyWeight({
     weight_kg: 72.0,
     note: "Control T19b",
     recorded_by: "T19 Verifier",
     date_str: todayT19,
   });
+  const fsT19b = await FinancialPlannerService.getFinancialSettings();
+  const nextPayT19b = getNextPaydayInfo(fsT19b, todayT19);
+  if (nextPayT19b) {
+    await query(
+      `INSERT INTO notification_queue (
+         source_type, source_id, stage, trigger_at, status,
+         title, message, callback_action_payload, idempotency_key, acknowledged_at
+       ) VALUES (
+         'QUINCENA_RESTOCK_PLAN', '00000000-0000-0000-0000-000000000003'::uuid,
+         'DAY_OF', NOW(), 'ACKNOWLEDGED',
+         'Plan T19b', 'Plan T19b', $1, $2, NOW()
+       ) ON CONFLICT (idempotency_key) DO NOTHING`,
+      [
+        `ack_notif:QUINCENA_PLAN_${nextPayT19b.nextPayDate}`,
+        `QUINCENA_PLAN_${nextPayT19b.nextPayDate}`,
+      ]
+    );
+  }
   const prevMonitoringT19 =
     await TelegramNotificationService.getMonitoringSettings();
   await TelegramNotificationService.updateMonitoringSettings(
@@ -2959,7 +2990,7 @@ async function runVerification() {
       "T22.4: weight_prompt debe enviar ForceReply con el texto esperado"
     );
 
-    // Responder con "x" via reply_to_message -> weight_invalid y restaura teclado persistente
+    // Responder con "x" via reply_to_message -> weight_invalid manteniendo ForceReply
     sentPayloads.length = 0;
     const invalidReply = await TelegramNotificationService.handleWebhookUpdate(
       {
@@ -2983,9 +3014,9 @@ async function runVerification() {
       | undefined;
     assert(
       invalidReply.action === "weight_invalid" &&
-        Array.isArray(invalidMarkup?.keyboard) &&
-        invalidMarkup?.force_reply !== true,
-      "T22.4: Respuesta invalida ('x') al prompt de peso debe retornar action=weight_invalid y restaurar teclado persistente sin ForceReply"
+        String(invalidSend?.body.text ?? "") === WEIGHT_FORCE_REPLY_INVALID_TEXT &&
+        invalidMarkup?.force_reply === true,
+      "T22.4: Respuesta invalida ('x') al prompt de peso debe retornar action=weight_invalid manteniendo ForceReply y explicando que puede escribir cancelar"
     );
 
     // Responder con "cancelar" al prompt de peso -> weight_cancelled y restaura teclado persistente
@@ -3110,14 +3141,14 @@ async function runVerification() {
       "T22.4: /peso 75.2 debe actualizar patient_weight_logs y patient_profile.weight_kg a 75.2"
     );
 
-    // Verificar snooze edita mensaje y limpia botones
+    // Verificar snooze edita mensaje reconstruyendo HTML y conserva boton Confirmar
     const snoozeNotifRes = await query<{ id: string }>(
       `INSERT INTO notification_queue (
          source_type, source_id, stage, trigger_at, status,
          title, message, callback_action_payload, idempotency_key
        ) VALUES (
          'MEDICATION_INTAKE', $1::uuid, 'EXACT_TIME', NOW(), 'SENT',
-         'Medicamentos de las 21:00', 'Lista', 'ack_cluster:test', 'T22_SNOOZE_TEST'
+         'Medicamentos de las 21:00', '<b>Medicamentos de las 21:00</b>\n\n- Med A: 1 tableta', 'ack_cluster:test', 'T22_SNOOZE_TEST'
        ) RETURNING id`,
       [sampleClusterId]
     );
@@ -3140,13 +3171,22 @@ async function runVerification() {
     );
     const editCall = sentPayloads.find((p) => p.method === "editMessageText");
     const ansCall = sentPayloads.find((p) => p.method === "answerCallbackQuery");
+    const snoozeKb = (
+      editCall?.body.reply_markup as {
+        inline_keyboard?: Array<Array<{ text: string; callback_data: string }>>;
+      }
+    )?.inline_keyboard;
     assert(
       snoozeRes.action === "snooze" &&
         String(ansCall?.body.text ?? "") === "Recordatorio pospuesto 15 minutos." &&
+        String(editCall?.body.text ?? "").includes("<b>Medicamentos de las 21:00</b>") &&
         String(editCall?.body.text ?? "").includes("Pospuesto 15 minutos.") &&
-        Array.isArray((editCall?.body.reply_markup as { inline_keyboard?: unknown[] })?.inline_keyboard) &&
-        (editCall?.body.reply_markup as { inline_keyboard: unknown[] }).inline_keyboard.length === 0,
-      "T22.4b: snooze debe editar el mensaje agregando 'Pospuesto 15 minutos.' y limpiar botones"
+        Array.isArray(snoozeKb) &&
+        snoozeKb.length === 1 &&
+        snoozeKb[0].length === 1 &&
+        snoozeKb[0][0].text === "Confirmar" &&
+        snoozeKb[0][0].callback_data === "ack_cluster:test",
+      "T22.4b: snooze debe reconstruir HTML desde DB, agregar 'Pospuesto 15 minutos.' y conservar el boton Confirmar"
     );
     await query(`DELETE FROM notification_queue WHERE id = $1::uuid`, [snoozeNotifRes.rows[0].id]);
   } finally {
@@ -3295,16 +3335,16 @@ async function runVerification() {
     const citasHtml = citasT23.statusHtml ?? "";
     const idxUpcoming = citasHtml.indexOf("<b>Próximas citas</b>");
     const idxPending = citasHtml.indexOf("<b>Pendientes de confirmar</b>");
-    const idxFuture = citasHtml.indexOf("Cita Futura T23: 2027-01-22 10:00");
-    const idxPast = citasHtml.indexOf("Cita Pasada T23: 2026-01-10 09:30");
+    const idxFuture = citasHtml.indexOf("Cita Futura T23: 22 ene 2027, 10:00");
+    const idxPast = citasHtml.indexOf("Cita Pasada T23: 10 ene 2026, 09:30");
     assert(
       idxUpcoming !== -1 &&
         idxPending !== -1 &&
         idxFuture > idxUpcoming &&
         idxFuture < idxPending &&
         idxPast > idxPending &&
-        !citasHtml.includes("2027-01-22 16:00") &&
-        !citasHtml.includes("2026-01-10 15:30"),
+        !citasHtml.includes("22 ene 2027, 16:00") &&
+        !citasHtml.includes("10 ene 2026, 15:30"),
       `T23.3: /citas debe separar futuras y pasadas en CDMX:\n${citasHtml}`
     );
   } finally {
@@ -3325,9 +3365,1068 @@ async function runVerification() {
     "  OK: Inventario dedicado PATIENT, resumen consolidado ADMIN y separacion de citas en /citas verificados."
   );
 
+  // T24: Dosis alternada dia a dia para Omega 3 + alta de Complejo B
+  console.log(
+    "\n[T24] Verificando dosis alternada para Omega 3 y alta de Complejo B..."
+  );
+  const t24Snap = await getCommandCenterSnapshot("2026-12-31", "ADMIN");
+  const omegaMed = t24Snap.medications.find(
+    (m) => m.name.toLowerCase() === "omega 3"
+  );
+  assert(omegaMed, "T24.1: Omega 3 debe existir");
+  assert(
+    omegaMed.presentation === "Cápsula blanda" &&
+      Number(omegaMed.dose_amount) === 2 &&
+      Number(omegaMed.alternate_dose_amount) === 1 &&
+      Number(omegaMed.daily_consumption_rate) === 1.5,
+    `T24.1: Omega 3 invalido: pres=${omegaMed.presentation}, dose=${omegaMed.dose_amount}, alt=${omegaMed.alternate_dose_amount}, rate=${omegaMed.daily_consumption_rate}`
+  );
+  assert(
+    calculateEffectiveDailyRate(2, "DAILY_SLOTS", 1, null, 1) === 1.5,
+    "T24.1: calculateEffectiveDailyRate debe devolver 1.5 para dosis 2/1 diaria"
+  );
+
+  assert(
+    resolveDoseForDate(
+      {
+        doseAmount: 2,
+        alternateDoseAmount: 1,
+        scheduleStartDate: "2026-12-31",
+      },
+      "2026-12-31"
+    ) === 2,
+    "T24.2: resolveDoseForDate(2026-12-31) debe ser 2"
+  );
+  assert(
+    resolveDoseForDate(
+      {
+        doseAmount: 2,
+        alternateDoseAmount: 1,
+        scheduleStartDate: "2026-12-31",
+      },
+      "2027-01-01"
+    ) === 1,
+    "T24.2: resolveDoseForDate(2027-01-01) debe ser 1"
+  );
+  assert(
+    resolveDoseForDate(
+      {
+        doseAmount: 2,
+        alternateDoseAmount: 1,
+        scheduleStartDate: "2026-12-31",
+      },
+      "2027-01-02"
+    ) === 2,
+    "T24.2: resolveDoseForDate(2027-01-02) debe ser 2"
+  );
+
+  // Limpiar logs de esas fechas para probar generacion exacta
+  await query(
+    `DELETE FROM intake_logs
+     WHERE medication_id = $1::uuid
+       AND scheduled_date_local IN ('2026-12-31'::date, '2027-01-01'::date, '2027-01-02'::date)`,
+    [omegaMed.id]
+  );
+  await DoseClusteringService.generateDailyIntakeLogsAndAlerts("2026-12-31");
+  await DoseClusteringService.generateDailyIntakeLogsAndAlerts("2027-01-01");
+  await DoseClusteringService.generateDailyIntakeLogsAndAlerts("2027-01-02");
+
+  const omegaLogsRes = await query<{
+    id: string;
+    date_local: string;
+    quantity_deducted: number;
+  }>(
+    `SELECT id, scheduled_date_local::text AS date_local, quantity_deducted::float8 AS quantity_deducted
+     FROM intake_logs
+     WHERE medication_id = $1::uuid
+       AND scheduled_date_local IN ('2026-12-31'::date, '2027-01-01'::date, '2027-01-02'::date)
+     ORDER BY scheduled_date_local ASC`,
+    [omegaMed.id]
+  );
+  assert(
+    omegaLogsRes.rows.length === 3,
+    `T24.2: Esperaba 3 intake_logs de Omega 3, obtuvo ${omegaLogsRes.rows.length}`
+  );
+  assert(
+    omegaLogsRes.rows[0].date_local === "2026-12-31" &&
+      omegaLogsRes.rows[0].quantity_deducted === 2 &&
+      omegaLogsRes.rows[1].date_local === "2027-01-01" &&
+      omegaLogsRes.rows[1].quantity_deducted === 1 &&
+      omegaLogsRes.rows[2].date_local === "2027-01-02" &&
+      omegaLogsRes.rows[2].quantity_deducted === 2,
+    `T24.2: Cantidades generadas incorrectas: ${JSON.stringify(omegaLogsRes.rows)}`
+  );
+
+  // Verificar descuento exacto via trigger al marcar como TAKEN
+  const omegaStockBeforeRes = await query<{ current_stock: number }>(
+    `SELECT current_stock::float8 AS current_stock FROM medications WHERE id = $1::uuid`,
+    [omegaMed.id]
+  );
+  const omegaStockBefore = omegaStockBeforeRes.rows[0].current_stock;
+  await query(
+    `UPDATE intake_logs SET status = 'TAKEN', taken_at = NOW() WHERE id = $1::uuid`,
+    [omegaLogsRes.rows[0].id]
+  );
+  const stockAfterDay1Res = await query<{ current_stock: number }>(
+    `SELECT current_stock::float8 AS current_stock FROM medications WHERE id = $1::uuid`,
+    [omegaMed.id]
+  );
+  assert(
+    stockAfterDay1Res.rows[0].current_stock === omegaStockBefore - 2,
+    `T24.2: Trigger debio descontar 2 en 2026-12-31 (antes=${omegaStockBefore}, despues=${stockAfterDay1Res.rows[0].current_stock})`
+  );
+  await query(
+    `UPDATE intake_logs SET status = 'TAKEN', taken_at = NOW() WHERE id = $1::uuid`,
+    [omegaLogsRes.rows[1].id]
+  );
+  const stockAfterDay2Res = await query<{ current_stock: number }>(
+    `SELECT current_stock::float8 AS current_stock FROM medications WHERE id = $1::uuid`,
+    [omegaMed.id]
+  );
+  assert(
+    stockAfterDay2Res.rows[0].current_stock === omegaStockBefore - 3,
+    `T24.2: Trigger debio descontar 1 en 2027-01-01 (antes=${stockAfterDay1Res.rows[0].current_stock}, despues=${stockAfterDay2Res.rows[0].current_stock})`
+  );
+
+  // Restaurar estado de Omega 3
+  await query(
+    `UPDATE intake_logs SET status = 'PENDING', taken_at = NULL WHERE id = ANY($1::uuid[])`,
+    [[omegaLogsRes.rows[0].id, omegaLogsRes.rows[1].id]]
+  );
+
+  // T24.3: Complejo B en bloque Desayuno (08:00)
+  const complejoB = t24Snap.medications.find(
+    (m) => m.name.toLowerCase() === "complejo b"
+  );
+  assert(complejoB, "T24.3: Complejo B debe existir");
+  assert(
+    Number(complejoB.current_stock) === 40 &&
+      Number(complejoB.dose_amount) === 1 &&
+      Number(complejoB.daily_consumption_rate) === 1 &&
+      complejoB.presentation === "Cápsula",
+    `T24.3: Datos de Complejo B invalidos: stock=${complejoB.current_stock}, dose=${complejoB.dose_amount}, rate=${complejoB.daily_consumption_rate}, pres=${complejoB.presentation}`
+  );
+  assert(
+    (complejoB.schedules ?? []).some((s) =>
+      s.effective_clustered_time.startsWith("08:00")
+    ),
+    "T24.3: Complejo B debe tener horario en bloque Desayuno (08:00)"
+  );
+
+  // T24.4: formatHumanDose para presentaciones compuestas
+  assert(
+    formatHumanDose(1, "Cápsula blanda") === "1 cápsula blanda",
+    `T24.4: formatHumanDose(1, 'Cápsula blanda') devolvio '${formatHumanDose(1, "Cápsula blanda")}'`
+  );
+  assert(
+    formatHumanDose(2, "Cápsula blanda") === "2 cápsulas blandas",
+    `T24.4: formatHumanDose(2, 'Cápsula blanda') devolvio '${formatHumanDose(2, "Cápsula blanda")}'`
+  );
+  assert(
+    formatHumanDose(1, "Cápsula") === "1 cápsula",
+    `T24.4: formatHumanDose(1, 'Cápsula') devolvio '${formatHumanDose(1, "Cápsula")}'`
+  );
+  assert(
+    formatHumanDose(2, "Cápsula") === "2 cápsulas",
+    `T24.4: formatHumanDose(2, 'Cápsula') devolvio '${formatHumanDose(2, "Cápsula")}'`
+  );
+
+  // T24.5: FinancialPlannerService proyecta Omega 3 usando tasa diaria 1.5
+  const finSnap = FinancialPlannerService.buildFinancialSnapshot(
+    [omegaMed],
+    [],
+    t24Snap.financial_settings,
+    [],
+    new Date("2026-12-31T12:00:00Z")
+  );
+  // Omega 3: $350 / 60 caps = $5.8333... * 1.5/dia * 30 dias = $262.50/mes
+  const expectedMonthlyRunRate = Number(((350 / 60) * 1.5 * 30).toFixed(2));
+  assert(
+    Math.abs(finSnap.summary.monthly_run_rate_meds - expectedMonthlyRunRate) <
+      0.5,
+    `T24.5: Esperaba run rate mensual Omega 3 ~${expectedMonthlyRunRate}, obtuvo ${finSnap.summary.monthly_run_rate_meds}`
+  );
+  console.log(
+    "  OK: Dosis alternada Omega 3 (2/1, 1.5/dia, trigger exacto), Complejo B (Desayuno 08:00, stock 40), formatHumanDose y FinancialPlannerService verificados."
+  );
+
+  // T25: Blindaje a prueba de balas del bot de Telegram (Fase 2)
+  console.log(
+    "\n[T25] Verificando snooze GREATEST/pasados, /tomas futuros+resumen, parser peso, media/forward, /restock 2 pasos y clampTelegramHtml..."
+  );
+
+  const cdmxT25 = getClinicalDateParts("America/Mexico_City");
+  const todayT25 = cdmxT25.dateStr;
+  const oldPastDate = "2026-01-05";
+
+  const t25SentPayloads: Array<{ method: string; body: Record<string, unknown> }> = [];
+  const origFetchT25 = globalThis.fetch;
+  const prevBotTokenT25 = process.env.TELEGRAM_BOT_TOKEN;
+  const prevWhSecretT25 = process.env.TELEGRAM_WEBHOOK_SECRET;
+  process.env.TELEGRAM_BOT_TOKEN = "123456:TEST_FAKE_TOKEN_T25";
+  process.env.TELEGRAM_WEBHOOK_SECRET = "test-secret-t25";
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const urlStr =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+        ? input.toString()
+        : input.url;
+    const method = urlStr.split("/").pop() ?? "";
+    const parsedBody = init?.body
+      ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+      : {};
+    t25SentPayloads.push({ method, body: parsedBody });
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        result: { message_id: 9500 + t25SentPayloads.length },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  }) as typeof fetch;
+
+  try {
+    // 25.1 snooze en bloque de hoy usa GREATEST(trigger_at, NOW()) y conserva Confirmar; dias pasados bloquean mutacion
+    const futureTriggerRes = await query<{ id: string; trigger_ms: string }>(
+      `INSERT INTO notification_queue (
+         source_type, source_id, stage, trigger_at, status,
+         title, message, callback_action_payload, idempotency_key
+       ) VALUES (
+         'MEDICATION_INTAKE', $1::uuid, 'EXACT_TIME',
+         NOW() + INTERVAL '40 minutes', 'SENT',
+         'Medicamentos futuros T25', '<b>Medicamentos futuros T25</b>\n\n- Med X: 1 tableta',
+         $2, 'T25_SNOOZE_GREATEST'
+       ) RETURNING id, (EXTRACT(EPOCH FROM trigger_at) * 1000)::bigint::text AS trigger_ms`,
+      [sampleClusterId, `ack_cluster:${sampleClusterId}:${todayT25}`]
+    );
+    const t25SnoozeId = futureTriggerRes.rows[0].id;
+    const triggerBeforeMs = Number(futureTriggerRes.rows[0].trigger_ms);
+
+    t25SentPayloads.length = 0;
+    const t25SnoozeRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92501,
+        callback_query: {
+          id: "cq_t25_snooze_greatest",
+          from: { id: 100100001 },
+          message: {
+            message_id: 801,
+            chat: { id: 100100001, type: "private" },
+            text: "Medicamentos futuros T25",
+          },
+          data: `snooze:${t25SnoozeId}:15`,
+        },
+      },
+      "test-secret-t25"
+    );
+    const triggerAfterRes = await query<{ trigger_ms: string }>(
+      `SELECT (EXTRACT(EPOCH FROM trigger_at) * 1000)::bigint::text AS trigger_ms
+       FROM notification_queue WHERE id = $1::uuid`,
+      [t25SnoozeId]
+    );
+    const triggerAfterMs = Number(triggerAfterRes.rows[0]?.trigger_ms ?? 0);
+    const snoozeEdit = t25SentPayloads.find((p) => p.method === "editMessageText");
+    const snoozeEditKb = (
+      snoozeEdit?.body.reply_markup as {
+        inline_keyboard?: Array<Array<{ text: string; callback_data: string }>>;
+      }
+    )?.inline_keyboard;
+    assert(
+      t25SnoozeRes.action === "snooze" &&
+        triggerAfterMs >= triggerBeforeMs + 14 * 60 * 1000 &&
+        String(snoozeEdit?.body.text ?? "").includes("<b>Medicamentos futuros T25</b>") &&
+        snoozeEditKb?.[0]?.[0]?.text === "Confirmar",
+      `T25.1: snooze debe usar GREATEST(trigger_at, NOW()) y conservar boton Confirmar (before=${triggerBeforeMs}, after=${triggerAfterMs})`
+    );
+    await query(`DELETE FROM notification_queue WHERE id = $1::uuid`, [t25SnoozeId]);
+
+    // snooze sobre fecha pasada
+    const pastSnoozeNotif = await query<{ id: string }>(
+      `INSERT INTO notification_queue (
+         source_type, source_id, stage, trigger_at, status,
+         title, message, callback_action_payload, idempotency_key
+       ) VALUES (
+         'MEDICATION_INTAKE', $1::uuid, 'EXACT_TIME',
+         ($2::text || ' 08:00:00')::timestamp AT TIME ZONE 'America/Mexico_City', 'SENT',
+         'Medicamentos pasados T25', '<b>Medicamentos pasados T25</b>',
+         $3, 'T25_PAST_SNOOZE'
+       ) RETURNING id`,
+      [sampleClusterId, oldPastDate, `ack_cluster:${sampleClusterId}:${oldPastDate}`]
+    );
+    t25SentPayloads.length = 0;
+    const pastSnoozeRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92502,
+        callback_query: {
+          id: "cq_t25_past_snooze",
+          from: { id: 100100001 },
+          message: {
+            message_id: 802,
+            chat: { id: 100100001, type: "private" },
+            text: "Medicamentos pasados T25",
+          },
+          data: `snooze:${pastSnoozeNotif.rows[0].id}:15`,
+        },
+      },
+      "test-secret-t25"
+    );
+    const pastSnoozeEdit = t25SentPayloads.find((p) => p.method === "editMessageText");
+    const pastSnoozeAns = t25SentPayloads.find((p) => p.method === "answerCallbackQuery");
+    assert(
+      pastSnoozeRes.action === "snooze_expired" &&
+        String(pastSnoozeAns?.body.text ?? "").includes("día anterior") &&
+        (pastSnoozeEdit?.body.reply_markup as { inline_keyboard: unknown[] })?.inline_keyboard.length === 0,
+      "T25.1b: snooze sobre fecha pasada debe bloquear mutacion y limpiar botones"
+    );
+    await query(`DELETE FROM notification_queue WHERE id = $1::uuid`, [
+      pastSnoozeNotif.rows[0].id,
+    ]);
+
+    // ack_cluster sobre fecha pasada NO debe descontar stock y debe limpiar botones
+    const clusterRowRes = await query<{ id: string }>(
+      `SELECT id FROM intake_clusters WHERE is_active = TRUE ORDER BY anchor_time ASC LIMIT 1`
+    );
+    const realClusterId = clusterRowRes.rows[0].id;
+    const stockBeforePastAck = await query<{ current_stock: number }>(
+      `SELECT current_stock::float8 AS current_stock FROM medications WHERE id = $1::uuid`,
+      [valproato.id]
+    );
+    const pastLogRes = await query<{ id: string }>(
+      `INSERT INTO intake_logs (
+         medication_id, cluster_id, scheduled_for, scheduled_date_local, status, quantity_deducted
+       ) VALUES (
+         $1::uuid, $2::uuid,
+         ($3::text || ' 08:00:00')::timestamp AT TIME ZONE 'America/Mexico_City',
+         $3::date, 'PENDING', 1
+       ) RETURNING id`,
+      [valproato.id, realClusterId, oldPastDate]
+    );
+    t25SentPayloads.length = 0;
+    const pastAckRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92503,
+        callback_query: {
+          id: "cq_t25_past_ack",
+          from: { id: 100100001 },
+          message: {
+            message_id: 803,
+            chat: { id: 100100001, type: "private" },
+            text: "Medicamentos pasados",
+          },
+          data: `ack_cluster:${realClusterId}:${oldPastDate}`,
+        },
+      },
+      "test-secret-t25"
+    );
+    const stockAfterPastAck = await query<{ current_stock: number }>(
+      `SELECT current_stock::float8 AS current_stock FROM medications WHERE id = $1::uuid`,
+      [valproato.id]
+    );
+    const pastLogAfter = await query<{ status: string }>(
+      `SELECT status FROM intake_logs WHERE id = $1::uuid`,
+      [pastLogRes.rows[0].id]
+    );
+    const pastAckEdit = t25SentPayloads.find((p) => p.method === "editMessageText");
+    assert(
+      pastAckRes.action === "expired_reminder" &&
+        pastLogAfter.rows[0]?.status === "PENDING" &&
+        stockAfterPastAck.rows[0]?.current_stock ===
+          stockBeforePastAck.rows[0]?.current_stock &&
+        (pastAckEdit?.body.reply_markup as { inline_keyboard: unknown[] })?.inline_keyboard.length === 0,
+      "T25.1c: ack_cluster sobre fecha pasada NO debe descontar stock y debe limpiar botones"
+    );
+    await query(`DELETE FROM intake_logs WHERE id = $1::uuid`, [
+      pastLogRes.rows[0].id,
+    ]);
+
+    // 25.2 /tomas omite Posponer (15 min) en bloques futuros y muestra resumen de bloques confirmados hoy
+    await query(`DELETE FROM intake_logs WHERE scheduled_date_local = $1::date`, [
+      todayT25,
+    ]);
+    await query(
+      `DELETE FROM notification_queue WHERE source_type = 'MEDICATION_INTAKE'`
+    );
+    await DoseClusteringService.generateDailyIntakeLogsAndAlerts(todayT25);
+
+    const morningClusterRes = await query<{ id: string; anchor_time: string }>(
+      `SELECT id, anchor_time::text AS anchor_time
+       FROM intake_clusters
+       WHERE is_active = TRUE
+       ORDER BY anchor_time ASC
+       LIMIT 1`
+    );
+    const morningClusterId = morningClusterRes.rows[0].id;
+    const morningHHMM = morningClusterRes.rows[0].anchor_time.slice(0, 5);
+    await query(
+      `UPDATE intake_logs
+       SET status = 'TAKEN', taken_at = NOW(), recorded_by = 'T25'
+       WHERE cluster_id = $1::uuid AND scheduled_date_local = $2::date`,
+      [morningClusterId, todayT25]
+    );
+
+    const futureClusterRes = await query<{ id: string }>(
+      `INSERT INTO intake_clusters (label, anchor_time, intake_rule, is_active)
+       VALUES ('Bloque Futuro T25', '23:59:00', 'NONE', TRUE)
+       RETURNING id`
+    );
+    const futureClusterId = futureClusterRes.rows[0].id;
+    await query(
+      `INSERT INTO intake_logs (
+         medication_id, cluster_id, scheduled_for, scheduled_date_local, status, quantity_deducted
+       ) VALUES (
+         $1::uuid, $2::uuid,
+         ($3::text || ' 23:59:00')::timestamp AT TIME ZONE 'America/Mexico_City',
+         $3::date, 'PENDING', 1
+       )`,
+      [valproato.id, futureClusterId, todayT25]
+    );
+
+    try {
+      t25SentPayloads.length = 0;
+      const tomasT25 = await TelegramNotificationService.handleWebhookUpdate(
+        {
+          update_id: 92504,
+          message: {
+            message_id: 804,
+            from: { id: 100100001 },
+            chat: { id: 100100001, type: "private" },
+            text: "Tomas de hoy",
+          },
+        },
+        "test-secret-t25"
+      );
+      const summaryMsg = t25SentPayloads.find(
+        (p) =>
+          p.method === "sendMessage" &&
+          String(p.body.text ?? "").includes("Ya confirmadas:")
+      );
+      const futureBlockMsg = t25SentPayloads.find(
+        (p) =>
+          p.method === "sendMessage" &&
+          String(p.body.text ?? "").includes("23:59")
+      );
+      const futureBlockKb = (
+        futureBlockMsg?.body.reply_markup as {
+          inline_keyboard?: Array<Array<{ text: string; callback_data: string }>>;
+        }
+      )?.inline_keyboard;
+      const futureNotifRow = await query<{ status: string }>(
+        `SELECT status FROM notification_queue WHERE idempotency_key = $1`,
+        [`CLUSTER_${futureClusterId}_${todayT25}`]
+      );
+      const hasFutureNow = cdmxT25.totalMinutes < 23 * 60 + 59;
+      assert(
+        tomasT25.action === "tomas_hoy" &&
+          summaryMsg !== undefined &&
+          String(summaryMsg.body.text ?? "").includes(morningHHMM) &&
+          futureBlockMsg !== undefined &&
+          (!hasFutureNow ||
+            (futureBlockKb?.flat().every((b) => !b.text.includes("Posponer")) === true &&
+              futureNotifRow.rows[0]?.status === "QUEUED")),
+        `T25.2: /tomas debe mostrar 'Ya confirmadas: ${morningHHMM}', omitir 'Posponer' en bloque futuro 23:59 y mantenerlo QUEUED`
+      );
+    } finally {
+      await query(`DELETE FROM notification_queue WHERE source_id = $1::uuid`, [
+        futureClusterId,
+      ]);
+      await query(`DELETE FROM intake_logs WHERE cluster_id = $1::uuid`, [
+        futureClusterId,
+      ]);
+      await query(`DELETE FROM intake_clusters WHERE id = $1::uuid`, [
+        futureClusterId,
+      ]);
+    }
+
+    // 25.3 parseWeightInput, prioridad de boton sobre ForceReply, confirmacion en 1 toque para numero suelto
+    const wLow = parseWeightInput("7");
+    const wHint = parseWeightInput("485");
+    const wValid = parseWeightInput("74,5 kgs");
+    assert(
+      !wLow.ok &&
+        wLow.reason === "out_of_range" &&
+        !wHint.ok &&
+        wHint.reason === "decimal_hint" &&
+        wHint.suggested === 48.5 &&
+        wValid.ok &&
+        wValid.value === 74.5 &&
+        wValid.hasExplicitUnit === true,
+      "T25.3a: parseWeightInput debe rechazar 7, sugerir 48.5 para 485 y aceptar '74,5 kgs'"
+    );
+
+    const priorityBtnRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92505,
+        message: {
+          message_id: 805,
+          from: { id: 100100001 },
+          chat: { id: 100100001, type: "private" },
+          text: "Tomas de hoy",
+          reply_to_message: {
+            message_id: 500,
+            text: WEIGHT_PROMPT_TEXT,
+          },
+        },
+      },
+      "test-secret-t25"
+    );
+    assert(
+      priorityBtnRes.action === "tomas_hoy",
+      `T25.3b: Boton 'Tomas de hoy' debe tener prioridad sobre ForceReply de peso (obtuvo ${priorityBtnRes.action})`
+    );
+
+    t25SentPayloads.length = 0;
+    const looseNumRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92506,
+        message: {
+          message_id: 806,
+          from: { id: 100100001 },
+          chat: { id: 100100001, type: "private" },
+          text: "74.5",
+        },
+      },
+      "test-secret-t25"
+    );
+    const looseSend = t25SentPayloads.find((p) => p.method === "sendMessage");
+    const looseKb = (
+      looseSend?.body.reply_markup as {
+        inline_keyboard?: Array<Array<{ text: string; callback_data: string }>>;
+      }
+    )?.inline_keyboard;
+    assert(
+      looseNumRes.action === "weight_confirm_prompt" &&
+        looseKb?.[0]?.[0]?.text === "Confirmar (74.5 kg)" &&
+        looseKb?.[0]?.[0]?.callback_data === "weight_confirm:74.5",
+      "T25.3c: Numero aislado '74.5' debe pedir confirmacion en 1 toque con [Confirmar (74.5 kg)]"
+    );
+
+    const confirmWeightRes =
+      await TelegramNotificationService.handleWebhookUpdate(
+        {
+          update_id: 92507,
+          callback_query: {
+            id: "cq_t25_weight_confirm",
+            from: { id: 100100001 },
+            message: {
+              message_id: 807,
+              chat: { id: 100100001, type: "private" },
+              text: "¿Quieres registrar 74.5 kg como tu peso de hoy?",
+            },
+            data: "weight_confirm:74.5",
+          },
+        },
+        "test-secret-t25"
+      );
+    const profT25 = await query<{ weight_kg: number }>(
+      `SELECT weight_kg::float8 AS weight_kg FROM patient_profile WHERE id = 1`
+    );
+    assert(
+      confirmWeightRes.action === "weight_logged" &&
+        Math.abs((profT25.rows[0]?.weight_kg ?? 0) - 74.5) < 0.001,
+      "T25.3d: weight_confirm:74.5 debe guardar 74.5 kg en patient_profile"
+    );
+
+    // 25.4 Foto sin caption (unsupported_media) y reenvio (forwarded_ignored)
+    t25SentPayloads.length = 0;
+    const mediaRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92508,
+        message: {
+          message_id: 808,
+          from: { id: 100100001 },
+          chat: { id: 100100001, type: "private" },
+        },
+      },
+      "test-secret-t25"
+    );
+    const mediaSend = t25SentPayloads.find((p) => p.method === "sendMessage");
+    assert(
+      mediaRes.action === "unsupported_media" &&
+        Array.isArray(
+          (mediaSend?.body.reply_markup as { keyboard?: unknown[] })?.keyboard
+        ),
+      "T25.4a: Foto/media sin texto debe responder unsupported_media restaurando teclado"
+    );
+
+    t25SentPayloads.length = 0;
+    const fwdRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92509,
+        message: {
+          message_id: 809,
+          from: { id: 100100001 },
+          chat: { id: 100100001, type: "private" },
+          text: "Tomas de hoy",
+          forward_date: 1767168000,
+        },
+      },
+      "test-secret-t25"
+    );
+    const fwdSend = t25SentPayloads.find((p) => p.method === "sendMessage");
+    assert(
+      fwdRes.action === "forwarded_ignored" &&
+        Array.isArray(
+          (fwdSend?.body.reply_markup as { keyboard?: unknown[] })?.keyboard
+        ),
+      "T25.4b: Mensaje reenviado debe responder forwarded_ignored sin mutar estado"
+    );
+
+    // 25.5 /restock con units_per_package = NULL (Rolet Sup) sin '+1 envase (+30)', con preview, back y cancel
+    assert(
+      rolet.units_per_package === null,
+      "T25.5: Rolet Sup debe tener units_per_package = NULL"
+    );
+    t25SentPayloads.length = 0;
+    const roletSelRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92510,
+        callback_query: {
+          id: "cq_t25_rolet_sel",
+          from: { id: 100100001 },
+          message: {
+            message_id: 810,
+            chat: { id: 100100001, type: "private" },
+            text: "Registrar restock",
+          },
+          data: `restock_sel:${rolet.id}`,
+        },
+      },
+      "test-secret-t25"
+    );
+    const roletEdit = t25SentPayloads.find((p) => p.method === "editMessageText");
+    const roletKbBtns =
+      (
+        roletEdit?.body.reply_markup as {
+          inline_keyboard?: Array<Array<{ text: string; callback_data: string }>>;
+        }
+      )?.inline_keyboard?.flat() ?? [];
+    assert(
+      roletSelRes.action === "restock_sel" &&
+        !roletKbBtns.some((b) => b.text.includes("envase")) &&
+        roletKbBtns.some((b) => b.callback_data === `restock_preview:${rolet.id}:14`) &&
+        roletKbBtns.some((b) => b.callback_data === "restock_back") &&
+        roletKbBtns.some((b) => b.callback_data === "restock_cancel"),
+      "T25.5a: restock_sel en Rolet Sup NO debe mostrar '+1 envase (+30)', debe usar restock_preview y tener back/cancel"
+    );
+
+    t25SentPayloads.length = 0;
+    const previewRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92511,
+        callback_query: {
+          id: "cq_t25_rolet_preview",
+          from: { id: 100100001 },
+          message: {
+            message_id: 810,
+            chat: { id: 100100001, type: "private" },
+            text: "Restock",
+          },
+          data: `restock_preview:${rolet.id}:14`,
+        },
+      },
+      "test-secret-t25"
+    );
+    const previewEdit = t25SentPayloads.find((p) => p.method === "editMessageText");
+    const previewBtns =
+      (
+        previewEdit?.body.reply_markup as {
+          inline_keyboard?: Array<Array<{ text: string; callback_data: string }>>;
+        }
+      )?.inline_keyboard?.flat() ?? [];
+    assert(
+      previewRes.action === "restock_preview" &&
+        String(previewEdit?.body.text ?? "").includes("¿Confirmar?") &&
+        previewBtns.some((b) => b.callback_data === `restock_add:${rolet.id}:14`) &&
+        previewBtns.some((b) => b.callback_data === `restock_sel:${rolet.id}`) &&
+        previewBtns.some((b) => b.callback_data === "restock_cancel"),
+      "T25.5b: restock_preview debe mostrar confirmacion con Confirmar/Cambiar/Cancelar"
+    );
+
+    const backRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92512,
+        callback_query: {
+          id: "cq_t25_rolet_back",
+          from: { id: 100100001 },
+          message: {
+            message_id: 810,
+            chat: { id: 100100001, type: "private" },
+            text: "Preview",
+          },
+          data: "restock_back",
+        },
+      },
+      "test-secret-t25"
+    );
+    const cancelRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92513,
+        callback_query: {
+          id: "cq_t25_rolet_cancel",
+          from: { id: 100100001 },
+          message: {
+            message_id: 810,
+            chat: { id: 100100001, type: "private" },
+            text: "Menu",
+          },
+          data: "restock_cancel",
+        },
+      },
+      "test-secret-t25"
+    );
+    assert(
+      backRes.action === "restock_back" && cancelRes.action === "restock_cancel",
+      "T25.5c: restock_back y restock_cancel deben responder correctamente"
+    );
+
+    // 25.6 clampTelegramHtml con > 4096 chars y multiples <b>
+    const longHtml = Array.from(
+      { length: 220 },
+      (_, idx) => `<b>Sección ${idx + 1}</b> detalle de texto largo para probar corte seguro`
+    ).join("\n");
+    const clamped = clampTelegramHtml(longHtml, 4096);
+    const openB = (clamped.match(/<b>/gi) ?? []).length;
+    const closeB = (clamped.match(/<\/b>/gi) ?? []).length;
+    const openI = (clamped.match(/<i>/gi) ?? []).length;
+    const closeI = (clamped.match(/<\/i>/gi) ?? []).length;
+    assert(
+      longHtml.length > 4096 &&
+        clamped.length <= 4096 &&
+        openB === closeB &&
+        openI === closeI &&
+        !clamped.includes("[...mensaje truncado]") &&
+        clamped.includes("(mensaje recortado)"),
+      `T25.6: clampTelegramHtml debe balancear etiquetas y evitar corchetes (len=${clamped.length}, <b>=${openB}/${closeB}, <i>=${openI}/${closeI})`
+    );
+  } finally {
+    globalThis.fetch = origFetchT25;
+    if (prevBotTokenT25 === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = prevBotTokenT25;
+    if (prevWhSecretT25 === undefined) delete process.env.TELEGRAM_WEBHOOK_SECRET;
+    else process.env.TELEGRAM_WEBHOOK_SECRET = prevWhSecretT25;
+  }
+
+  console.log(
+    "  OK: snooze GREATEST/pasados, /tomas futuros+resumen, peso natural/confirmacion, media/forward, /restock 2 pasos y clampTelegramHtml verificados."
+  );
+
+  // T26: Fase 3 - 4 prioridades naturales, RESTOCK_ALERT a PATIENT, Plan de compras quincenal y citas humanizadas
+  console.log(
+    "\n[T26] Verificando 4 prioridades naturales, RESTOCK_ALERT a PATIENT, Plan de compras quincenal y citas humanizadas..."
+  );
+
+  // 26.1 Helper classifySupplyPriority y Estado de inventario en 4 prioridades
+  assert(
+    classifySupplyPriority(5).key === "critical" &&
+      classifySupplyPriority(7).label === "Prioridad crítica" &&
+      classifySupplyPriority(8).key === "high" &&
+      classifySupplyPriority(15).label === "Prioridad alta" &&
+      classifySupplyPriority(16).key === "medium" &&
+      classifySupplyPriority(30).label === "Prioridad media" &&
+      classifySupplyPriority(31).key === "low" &&
+      classifySupplyPriority(null).label === "Prioridad baja",
+    "T26.1: classifySupplyPriority debe mapear correctamente los 4 tramos"
+  );
+
+  const t26MedIds: string[] = [];
+  const t26SeedMeds = [
+    { name: "Med Critico T26", stock: 5, rate: 1, pkg: 30, price: 320 },
+    { name: "Med Alto T26", stock: 12, rate: 1, pkg: 30, price: 280 },
+    { name: "Med Medio T26", stock: 24, rate: 1, pkg: 30, price: 190 },
+    { name: "Med Bajo T26", stock: 60, rate: 1, pkg: 30, price: 150 },
+    { name: "Med Sin Stock T26", stock: null as number | null, rate: 1, pkg: null as number | null, price: null as number | null },
+  ];
+  for (const sm of t26SeedMeds) {
+    const ins = await query<{ id: string }>(
+      `INSERT INTO medications (
+         name, presentation, dose_amount, frequency_type, frequency_value,
+         daily_consumption_rate, intake_rule, is_active, current_stock,
+         units_per_package, package_price
+       ) VALUES ($1, 'Tableta', 1, 'DAILY_SLOTS', 1, $2, 'NONE', TRUE, $3, $4, $5)
+       RETURNING id`,
+      [sm.name, sm.rate, sm.stock, sm.pkg, sm.price]
+    );
+    t26MedIds.push(ins.rows[0].id);
+  }
+
+  let sampleInvHtmlForLog = "";
+  let samplePlanHtmlForLog = "";
+  try {
+    const invHtmlT26 =
+      await TelegramNotificationService.generatePatientInventoryHtml();
+    sampleInvHtmlForLog = invHtmlT26;
+    const iCrit = invHtmlT26.indexOf("<b>Prioridad crítica</b>");
+    const iHigh = invHtmlT26.indexOf("<b>Prioridad alta</b>");
+    const iMed = invHtmlT26.indexOf("<b>Prioridad media</b>");
+    const iLow = invHtmlT26.indexOf("<b>Prioridad baja</b>");
+    const iNull = invHtmlT26.indexOf("<b>Sin stock registrado</b>");
+    assert(
+      iCrit !== -1 &&
+        iHigh !== -1 &&
+        iMed !== -1 &&
+        iLow !== -1 &&
+        iNull !== -1 &&
+        iCrit < iHigh &&
+        iHigh < iMed &&
+        iMed < iLow &&
+        iLow < iNull &&
+        invHtmlT26.includes("Med Critico T26: 5 tabletas (5 días)") &&
+        invHtmlT26.includes("Med Alto T26: 12 tabletas (12 días)") &&
+        invHtmlT26.includes("Med Medio T26: 24 tabletas (24 días)") &&
+        invHtmlT26.includes("Med Bajo T26: 60 tabletas (60 días)") &&
+        invHtmlT26.includes("- Med Sin Stock T26") &&
+        !invHtmlT26.includes("<=") &&
+        !invHtmlT26.includes("["),
+      `T26.1: Inventario en 4 prioridades invalido:\n${invHtmlT26}`
+    );
+
+    // 26.2 RESTOCK_ALERT enruta a PATIENT segun receive_restock_alerts y despacha HTML limpio
+    const t26BaseRec = {
+      id: "00000000-0000-0000-0000-000000000260",
+      full_name: "Paciente T26",
+      role: "PATIENT",
+      telegram_chat_id: "100100001",
+      receive_med_reminders: true,
+      receive_event_reminders: true,
+      receive_topic_reminders: false,
+      receive_missed_block_alerts: false,
+      receive_weekly_report: false,
+      receive_change_alerts: false,
+      is_active: true,
+      created_at: new Date().toISOString(),
+    };
+    assert(
+      recipientMatchesSourceType(
+        { ...t26BaseRec, receive_restock_alerts: true },
+        "RESTOCK_ALERT"
+      ) === true &&
+        recipientMatchesSourceType(
+          { ...t26BaseRec, receive_restock_alerts: false },
+          "RESTOCK_ALERT"
+        ) === false &&
+        recipientMatchesSourceType(
+          { ...t26BaseRec, receive_restock_alerts: true },
+          "QUINCENA_RESTOCK_PLAN"
+        ) === true &&
+        recipientMatchesSourceType(
+          { ...t26BaseRec, receive_restock_alerts: false },
+          "QUINCENA_RESTOCK_PLAN"
+        ) === false,
+      "T26.2: RESTOCK_ALERT y QUINCENA_RESTOCK_PLAN deben respetar receive_restock_alerts en PATIENT"
+    );
+
+    await query(`DELETE FROM notification_queue WHERE source_type = 'RESTOCK_ALERT'`);
+    await DoseClusteringService.adjustMedicationStock(
+      t26MedIds[0],
+      4,
+      "Conteo T26",
+      { role: "ADMIN", actor: "T26 Verifier" }
+    );
+    const queuedRestockT26 = await query<{ message: string; title: string }>(
+      `SELECT title, message FROM notification_queue
+       WHERE source_type = 'RESTOCK_ALERT' AND source_id = $1::uuid LIMIT 1`,
+      [t26MedIds[0]]
+    );
+    assert(
+      queuedRestockT26.rows.length === 1 &&
+        !queuedRestockT26.rows[0].title.includes("[ALERTA DE RESTOCK CRITICO]") &&
+        queuedRestockT26.rows[0].message.includes("Medicamento por agotarse") &&
+        queuedRestockT26.rows[0].message.includes("prioridad crítica") &&
+        !queuedRestockT26.rows[0].message.includes("<="),
+      `T26.2: RESTOCK_ALERT encolado debe tener estilo limpio Opcion A: ${JSON.stringify(queuedRestockT26.rows[0])}`
+    );
+
+    const t26Payloads: Array<{ method: string; body: Record<string, unknown> }> = [];
+    const origFetchT26 = globalThis.fetch;
+    const prevTokT26 = process.env.TELEGRAM_BOT_TOKEN;
+    process.env.TELEGRAM_BOT_TOKEN = "123456:TEST_FAKE_TOKEN_T26";
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const urlStr =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+          ? input.toString()
+          : input.url;
+      const method = urlStr.split("/").pop() ?? "";
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      t26Payloads.push({ method, body });
+      return new Response(
+        JSON.stringify({ ok: true, result: { message_id: 9700 + t26Payloads.length } }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch;
+    try {
+      await query(
+        `UPDATE telegram_recipients SET receive_restock_alerts = TRUE WHERE telegram_chat_id = '100100001'`
+      );
+      await TelegramNotificationService.dispatchDueQueueOnly();
+      const restockSendToPatient = t26Payloads.find(
+        (p) =>
+          p.method === "sendMessage" &&
+          String(p.body.chat_id) === "100100001" &&
+          String(p.body.text ?? "").includes("Medicamento por agotarse")
+      );
+      assert(
+        restockSendToPatient !== undefined &&
+          !String(restockSendToPatient.body.text ?? "").includes("[ALERTA DE RESTOCK CRITICO]") &&
+          String(restockSendToPatient.body.text ?? "").includes("Med Critico T26") &&
+          String(restockSendToPatient.body.text ?? "").includes("quedan 4 tabletas"),
+        "T26.2: PATIENT con receive_restock_alerts=TRUE debe recibir RESTOCK_ALERT limpio"
+      );
+    } finally {
+      globalThis.fetch = origFetchT26;
+      if (prevTokT26 === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+      else process.env.TELEGRAM_BOT_TOKEN = prevTokT26;
+    }
+
+    // 26.3 Plan de compras quincenal ("Plan de compras" y /plan)
+    const planBtnRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92601,
+        message: {
+          message_id: 901,
+          from: { id: 100100001 },
+          chat: { id: 100100001, type: "private" },
+          text: "Plan de compras",
+        },
+      },
+      null,
+      { skipSecretCheck: true }
+    );
+    const planCmdRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92602,
+        message: {
+          message_id: 902,
+          from: { id: 100100001 },
+          chat: { id: 100100001, type: "private" },
+          text: "/plan",
+        },
+      },
+      null,
+      { skipSecretCheck: true }
+    );
+    const planHtml = planBtnRes.statusHtml ?? "";
+    samplePlanHtmlForLog = planHtml;
+    assert(
+      planBtnRes.action === "plan_compras" &&
+        planCmdRes.action === "plan_compras" &&
+        planHtml === planCmdRes.statusHtml &&
+        planHtml.startsWith("<b>Plan de compras</b>") &&
+        planHtml.includes("<b>Próxima quincena (") &&
+        planHtml.includes("<b>Siguiente quincena (") &&
+        planHtml.includes("Total estimado: $") &&
+        planHtml.includes("Sugerencia:") &&
+        planHtml.includes("<b>Pendientes de stock o precio</b>") &&
+        planHtml.includes("- Med Sin Stock T26") &&
+        !planHtml.includes("<=") &&
+        !planHtml.includes("["),
+      `T26.3: Plan de compras invalido:\n${planHtml}`
+    );
+
+    // 26.4 Aviso automatico pre-quincena idempotente (<= 2 dias, hora >= 15) + ack_notif por PATIENT
+    await query(
+      `DELETE FROM notification_queue WHERE source_type = 'QUINCENA_RESTOCK_PLAN'`
+    );
+    const prePaydayEarly = new Date("2027-01-13T18:00:00Z"); // 12:00 CDMX (hora < 15)
+    const prePaydayReady = new Date("2027-01-13T21:30:00Z"); // 15:30 CDMX (faltan 2 dias para 15 ene)
+    const qpEarly = await TelegramNotificationService.evaluateRestockPlanSchedule(
+      prePaydayEarly
+    );
+    const qp1 = await TelegramNotificationService.evaluateRestockPlanSchedule(
+      prePaydayReady
+    );
+    const qp2 = await TelegramNotificationService.evaluateRestockPlanSchedule(
+      prePaydayReady
+    );
+    const qpRows = await query<{ id: string; callback_action_payload: string }>(
+      `SELECT id, callback_action_payload
+       FROM notification_queue
+       WHERE source_type = 'QUINCENA_RESTOCK_PLAN'
+         AND idempotency_key = 'QUINCENA_PLAN_2027-01-15'`
+    );
+    assert(
+      qpEarly.queued === false &&
+        qp1.queued === true &&
+        qp2.queued === false &&
+        qpRows.rows.length === 1,
+      "T26.4: QUINCENA_RESTOCK_PLAN debe encolar exactamente 1 fila cuando faltan <=2 dias y hora >= 15"
+    );
+
+    const patientAckPlan = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92603,
+        callback_query: {
+          id: "sim_t26_ack_plan",
+          from: { id: 100100001 },
+          message: { message_id: 903, chat: { id: 100100001, type: "private" } },
+          data: qpRows.rows[0].callback_action_payload,
+        },
+      },
+      null,
+      { skipSecretCheck: true }
+    );
+    const qpAfterAck = await query<{ status: string }>(
+      `SELECT status FROM notification_queue WHERE id = $1::uuid`,
+      [qpRows.rows[0].id]
+    );
+    assert(
+      patientAckPlan.action === "ack_notif" &&
+        qpAfterAck.rows[0]?.status === "ACKNOWLEDGED",
+      "T26.4: PATIENT debe poder confirmar QUINCENA_RESTOCK_PLAN con ack_notif:"
+    );
+
+    // 26.5 fn_schedule_cascading_alerts sin corchetes [RECORDATORIO y con escape HTML
+    const t26Evt = await ClinicalEventsService.createClinicalEvent(
+      {
+        title: "Consulta <Control> & Seguimiento T26",
+        category: "APPOINTMENT",
+        event_datetime: "2027-02-20T16:00:00.000Z",
+        is_recurring: false,
+        preparation_instructions: "Traer estudios <previos> & orden",
+      },
+      "T26 Verifier"
+    );
+    const evtCascadeRows = await query<{ title: string; message: string }>(
+      `SELECT title, message FROM notification_queue
+       WHERE source_type = 'CLINICAL_EVENT' AND source_id = $1::uuid`,
+      [t26Evt.id]
+    );
+    assert(
+      evtCascadeRows.rows.length === 4 &&
+        evtCascadeRows.rows.every(
+          (r) =>
+            !r.title.includes("[RECORDATORIO") &&
+            !r.message.includes("Accion requerida para manana") &&
+            r.message.includes("hrs CDMX") &&
+            r.message.includes("Traer estudios &lt;previos&gt; &amp; orden")
+        ),
+      `T26.5: Recordatorios de citas deben ser naturales sin corchetes y con HTML escapado: ${JSON.stringify(evtCascadeRows.rows)}`
+    );
+    await ClinicalEventsService.deleteClinicalEvent(t26Evt.id);
+    await query(
+      `DELETE FROM notification_queue WHERE source_type = 'QUINCENA_RESTOCK_PLAN'`
+    );
+  } finally {
+    if (t26MedIds.length > 0) {
+      await query(`DELETE FROM notification_queue WHERE source_type = 'RESTOCK_ALERT' AND source_id = ANY($1::uuid[])`, [t26MedIds]);
+      await query(`DELETE FROM medications WHERE id = ANY($1::uuid[])`, [t26MedIds]);
+    }
+  }
+
+  if (process.env.PRINT_T26_SAMPLES === "1") {
+    console.log("\n--- SAMPLE_INVENTARIO_HTML ---\n" + sampleInvHtmlForLog);
+    console.log("\n--- SAMPLE_PLAN_COMPRAS_HTML ---\n" + samplePlanHtmlForLog);
+  }
+
+  console.log(
+    "  OK: 4 prioridades naturales, RESTOCK_ALERT a PATIENT, Plan de compras quincenal y citas humanizadas verificados."
+  );
+
   await closeDbForTests();
   console.log(
-    "\n=== TODAS LAS PRUEBAS (T1 - T23) PASARON EXITOSAMENTE ==="
+    "\n=== TODAS LAS PRUEBAS (T1 - T26) PASARON EXITOSAMENTE ==="
   );
 }
 

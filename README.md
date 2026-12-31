@@ -1,6 +1,6 @@
 # Sistema de Seguimiento Clinico, Farmacologico y Financiero Familiar
 
-Fuente de verdad tecnica, operativa y de arquitectura del repositorio (estado posterior al cierre de `AUD-01`..`AUD-21`, Fase 2 de Optimizacion de Compute en Neon y Fase 4 de Evolucion de Peso). Disenado para lectura directa por direccion tecnica y nuevos contextos de trabajo.
+Fuente de verdad tecnica, operativa y de arquitectura del repositorio (estado posterior al cierre de `AUD-01`..`AUD-21`, Fase 2 de Optimizacion de Compute en Neon, Evolucion de Peso y Fase 3 de Inventario en 4 Prioridades / Plan de Compras Quincenal). Disenado para lectura directa por direccion tecnica y nuevos contextos de trabajo.
 
 ---
 
@@ -29,7 +29,7 @@ vercel.json                                      Region iad1, headers HTTP de se
 scripts/
   init-neon.ts                                   Inicializacion/migracion idempotente de esquema, triggers y semilla sobre DB configurada
   reset-and-seed.ts                              Reinicio destructivo (TRUNCATE CASCADE) preservando destinatarios reales de Telegram
-  verify-system.ts                               Suite integral T1-T22 ejecutada sobre PGlite aislado (FORCE_PGLITE=1)
+  verify-system.ts                               Suite integral T1-T26 ejecutada sobre PGlite aislado (FORCE_PGLITE=1)
 src/app/
   page.tsx                                       Entrada principal (SSR, obliga sesion antes de renderizar datos clinicos)
   api/                                           15 Route Handlers (detalle en seccion 1.3)
@@ -60,7 +60,7 @@ src/lib/
     client.ts                                    Transporte dual Neon (HTTP + Pool WS), PGlite dinamico y guard de produccion
     schema.sql                                   19 tablas, 9 enums, constraints CHECK/UNIQUE, 24 indices y migraciones idempotentes
     triggers.sql                                 fn_escape_telegram_html, trg_after_intake_taken y fn_schedule_cascading_alerts
-    seed.ts                                      Linea base clinica real (3 bloques, 7 medicamentos, eventos y configuraciones)
+    seed.ts                                      Linea base clinica real (3 bloques, 8 medicamentos, eventos y configuraciones)
   services/
     auth.service.ts                              Autenticacion, rate limiting en auth_login_attempts y rotacion de credenciales con session_version
     command-center.service.ts                    Snapshot consolidado en consulta SQL agregada + sanitizacion sigilosa para PATIENT
@@ -212,8 +212,10 @@ Todas las rutas exportan `dynamic = "force-dynamic"`, `preferredRegion = "iad1"`
 
 | Perfil | Teclado Persistente Exacto | Comandos |
 | :--- | :--- | :--- |
-| **`PATIENT`** | `Tomas de hoy` / `Registrar peso` / `Registrar restock` / `Próximas citas` / `Estado de inventario` | `/start`, `/menu`, `/tomas`, `/peso`, `/peso <kg>`, `/restock`, `/citas`, `/estado` |
+| **`PATIENT`** | `Tomas de hoy` / `Registrar peso` / `Registrar restock` / `Próximas citas` / `Estado de inventario` / `Plan de compras` | `/start`, `/menu`, `/tomas`, `/peso`, `/peso <kg>`, `/restock`, `/citas`, `/estado`, `/plan` |
 | **`ADMIN`** (y roles cuidadores) | `Estado general` / `Reporte semanal` / `Próximas citas` / `Cambios recientes` | Todos los anteriores + `/reporte` y `/cambios` |
+
+El comando `Estado de inventario` (`/estado` para `PATIENT`) clasifica el stock en 4 prioridades naturales (`Prioridad crítica`, `Prioridad alta`, `Prioridad media`, `Prioridad baja`) mas `Sin stock registrado`. `Plan de compras` (`/plan`) proyecta las siguientes 2 quincenas con totales estimados, prioridad natural, sugerencia de reparto y medicamentos pendientes de stock o precio; ademas, el aviso automatico pre-quincena (`QUINCENA_RESTOCK_PLAN`) se encola de forma idempotente dentro del preflight unico de 1 consulta cuando faltan 2 dias o menos para quincena y la hora CDMX es `>= 15:00`, respetando `receive_restock_alerts` (habilitado tambien para `PATIENT` junto con `RESTOCK_ALERT`).
 
 Los botones antiguos con corchetes (por ejemplo `[ Tomas de Hoy ]` o `[ Proximas Citas ]`) siguen siendo compatibles mediante normalización del texto entrante. Si un `PATIENT` envia `/reporte` o `/cambios`, el bot responde con su menu normal sin revelar funciones administrativas.
 
@@ -246,7 +248,7 @@ Los botones antiguos con corchetes (por ejemplo `[ Tomas de Hoy ]` o `[ Proximas
 ## 5. Linea Base Clinica Real (`src/lib/db/seed.ts`)
 
 - **3 bloques horarios (`America/Mexico_City`)**: Desayuno (`08:00`, `WITH_FOOD`), Vespertino (`15:00`, `WITH_FOOD`), Cena / Noche (`21:00`, `WITH_FOOD`).
-- **7 medicamentos**: Leflunomida 20 mg (L-V), Omega 3, Rolet Sup 80/12.5 (stock/precio diferidos `NULL`), Valproato semisodico 500 mg (`08/15/21h`), Quetiapina 100 mg (`08/21h`), Amlodipino 5 mg (`21h`), Fluanxol 20 mg (cada 3 semanas, cita oficial `2026-11-27 16:00:00+00`).
+- **8 medicamentos**: Leflunomida 20 mg (L-V), Omega 3 (dosis alternada `2/1 Cápsula blanda`, inicio `2026-12-31`, tasa `1.5/dia`), Complejo B (`1 Cápsula` diaria en Desayuno, stock inicial `40`), Rolet Sup 80/12.5 (stock/precio diferidos `NULL`), Valproato semisodico 500 mg (`08/15/21h`), Quetiapina 100 mg (`08/21h`), Amlodipino 5 mg (`21h`), Fluanxol 20 mg (cada 3 semanas, cita oficial `2026-11-27 16:00:00+00`).
 
 ---
 
@@ -275,7 +277,7 @@ npm install
 # Verificar tipos TypeScript
 npx tsc --noEmit
 
-# Suite integral T1 - T22 sobre PGlite aislado (FORCE_PGLITE=1)
+# Suite integral T1 - T26 sobre PGlite aislado (FORCE_PGLITE=1)
 npm run verify
 
 # Migracion/inicializacion idempotente SEGURA sobre Neon (aplica schema.sql, triggers.sql y seed si esta vacia)
@@ -290,14 +292,14 @@ npm run build
 npm run dev
 ```
 
-La suite `npm run verify` cubre **`T1` a `T22`**, incluyendo periodicidad, HMAC/RBAC sigiloso, versionado/restauracion, triggers SQL, CRUD en los 6 modulos, generacion autonoma en cron con `cluster_id IS NULL` (`T12`), despacho `LIMIT 10` con `locked_until` (`T14`), seguridad/autor en servidor (`T18`), proteccion de `snooze`, fast-path ocioso, `dispatchDueQueueOnly` y paridad TS de snapshot (`T19`), `preprocessNumericInput` / RBAC simplificado de tomas (`T20`), historico diario de peso + `WEIGHT_REMINDER` exclusivo para `PATIENT` (`T21`), y reforma UX limpia de Telegram (cero corchetes en botones, bloque con 2 botones, `ForceReply` de peso y compatibilidad legacy en `T22`).
+La suite `npm run verify` cubre **`T1` a `T26`**, incluyendo periodicidad, HMAC/RBAC sigiloso, versionado/restauracion, triggers SQL, CRUD en los 6 modulos, generacion autonoma en cron con `cluster_id IS NULL` (`T12`), despacho `LIMIT 10` con `locked_until` (`T14`), seguridad/autor en servidor (`T18`), proteccion de `snooze`, fast-path ocioso, `dispatchDueQueueOnly` y paridad TS de snapshot (`T19`), `preprocessNumericInput` / RBAC simplificado de tomas (`T20`), historico diario de peso + `WEIGHT_REMINDER` exclusivo para `PATIENT` (`T21`), reforma UX limpia de Telegram (`T22`), inventario dedicado `PATIENT` y separacion de citas (`T23`), dosis alternada de `Omega 3` y alta de `Complejo B` (`T24`), blindaje completo del bot (`T25`) e inventario en 4 prioridades, `RESTOCK_ALERT` para `PATIENT`, `Plan de compras` quincenal y citas humanizadas (`T26`).
 
 ### 6.3 Configuracion de Neon y Jobs Externos (`cron-job.org`)
 
 - **Neon**: compute fijo **`0.25 CU`**, auto-suspend **`300s`**, region `iad1`.
 - **`vercel.json`**: sin clave `"crons"` (compatible con plan Hobby).
 - **4 jobs en `cron-job.org`** (`America/Mexico_City`, metodo `GET` o `POST`, timeout `15s`, cabecera `Authorization: Bearer <CRON_SECRET>`, destino `https://<tu-dominio>.vercel.app/api/cron/dispatch`):
-  1. **Bloques y tolerancias de snooze:** `0,16,32 8,15,21 * * *` (`08:00/16/32`, `15:00/16/32`, `21:00/16/32`).
+  1. **Bloques y tolerancias de snooze:** `0,16,32,48 8,15,21 * * *` (`08:00/16/32/48`, `15:00/16/32/48`, `21:00/16/32/48`).
   2. **Auditoria de bloques no tomados (+60 min):** `1 9,16,22 * * *` (`09:01`, `16:01`, `22:01`).
   3. **Barrido de mediodia (citas, estudios y temas):** `0 12 * * *` (`12:00`).
   4. **Reporte semanal de comportamiento (Admin):** `0 20 * * 0` (Domingos `20:00`).
