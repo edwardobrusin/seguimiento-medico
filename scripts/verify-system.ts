@@ -38,7 +38,15 @@ import { FinancialPlannerService } from "../src/lib/services/financial-planner.s
 import { FollowUpTopicsService } from "../src/lib/services/follow-up-topics.service";
 import { MedicationVersionService } from "../src/lib/services/medication-version.service";
 import { PatientDossierService } from "../src/lib/services/patient-dossier.service";
-import { TelegramNotificationService, recipientMatchesSourceType } from "../src/lib/services/telegram-notification.service";
+import {
+  ADMIN_PERSISTENT_KEYBOARD,
+  PATIENT_PERSISTENT_KEYBOARD,
+  TelegramNotificationService,
+  WEIGHT_PROMPT_TEXT,
+  formatHumanDose,
+  formatIntakeRuleSuffix,
+  recipientMatchesSourceType,
+} from "../src/lib/services/telegram-notification.service";
 import type { Medication } from "../src/lib/types/clinical";
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -619,9 +627,11 @@ async function runVerification() {
     { skipSecretCheck: true }
   );
   assert(
-    (unknownStart.statusHtml ?? "").includes("[ACCESO NO AUTORIZADO]") &&
-      (unknownStart.statusHtml ?? "").includes("999888777"),
-    "Chat ID desconocido en /start debe recibir [ACCESO NO AUTORIZADO] y mostrar su ID"
+    (unknownStart.statusHtml ?? "").toLowerCase().includes("no está autorizado") &&
+      (unknownStart.statusHtml ?? "").includes("999888777") &&
+      !(unknownStart.statusHtml ?? "").includes("[") &&
+      !(unknownStart.statusHtml ?? "").includes("]"),
+    "Chat ID desconocido en /start debe indicar acceso no autorizado sin corchetes y mostrar su ID"
   );
 
   const unknownTomas = await TelegramNotificationService.handleWebhookUpdate(
@@ -637,9 +647,10 @@ async function runVerification() {
     { skipSecretCheck: true }
   );
   assert(
-    (unknownTomas.statusHtml ?? "").includes("[ACCESO RESTRINGIDO]") &&
+    (unknownTomas.statusHtml ?? "").toLowerCase().includes("no está autorizada") &&
+      !(unknownTomas.statusHtml ?? "").includes("[") &&
       unknownTomas.action === "unauthorized_chat",
-    "Chat ID desconocido en /tomas debe recibir [ACCESO RESTRINGIDO] sin exponer datos"
+    "Chat ID desconocido en /tomas debe rechazarse sin corchetes ni exponer datos"
   );
 
   const unknownCallback = await TelegramNotificationService.handleWebhookUpdate(
@@ -659,9 +670,10 @@ async function runVerification() {
     { skipSecretCheck: true }
   );
   assert(
-    (unknownCallback.statusHtml ?? "").includes("[ACCESO RESTRINGIDO]") &&
+    (unknownCallback.statusHtml ?? "").toLowerCase().includes("no está autorizada") &&
+      !(unknownCallback.statusHtml ?? "").includes("[") &&
       unknownCallback.action === "unauthorized_chat",
-    "Chat ID desconocido en callback_query debe recibir [ACCESO RESTRINGIDO]"
+    "Chat ID desconocido en callback_query debe rechazarse sin corchetes"
   );
 
   // 10b. Edicion de destinatario persiste sus 7 permisos
@@ -1166,8 +1178,10 @@ async function runVerification() {
     { skipSecretCheck: true }
   );
   assert(
-    (startAsPatient.statusHtml ?? "").includes("TERMINAL CLINICA DEL PACIENTE"),
-    "Al cambiar a PATIENT, /start debe entregar inmediatamente menu/teclado de Paciente"
+    (startAsPatient.statusHtml ?? "").includes("Seguimiento médico") &&
+      !(startAsPatient.statusHtml ?? "").includes("----") &&
+      !(startAsPatient.statusHtml ?? "").includes("["),
+    "Al cambiar a PATIENT, /start debe entregar inmediatamente menu/teclado limpio de Paciente"
   );
 
   // Limpiar registros temporales de T11
@@ -2748,10 +2762,9 @@ async function runVerification() {
     wr1.queued === true &&
       wr2.queued === false &&
       Number(reminderAfterOldRes.rows[0]?.count ?? 0) === 1 &&
-      (reminderAfterOldRes.rows[0]?.message ?? "").includes(
-        "[RECORDATORIO SEMANAL DE PESO]"
-      ),
-    "T21.6: Con ultimo registro hace 8 dias y hora >= 12:00, debe encolarse exactamente 1 WEIGHT_REMINDER idempotente"
+      (reminderAfterOldRes.rows[0]?.message ?? "").includes("Control de peso") &&
+      !(reminderAfterOldRes.rows[0]?.message ?? "").includes("[RECORDATORIO"),
+    "T21.6: Con ultimo registro hace 8 dias y hora >= 12:00, debe encolarse exactamente 1 WEIGHT_REMINDER idempotente con texto limpio"
   );
 
   // 21.7 Eliminar ultimo registro restante no falla y deja patient_profile.weight_kg consistente
@@ -2768,9 +2781,354 @@ async function runVerification() {
     "  OK: Historico diario, upsert idempotente, sanitizacion PATIENT, enrutamiento y recordatorio semanal verificados."
   );
 
+  // T22: Reforma UX Telegram (Opcion A: cero corchetes, 2 botones en bloques, ForceReply peso y compatibilidad legacy)
+  console.log(
+    "\n[T22] Verificando UX limpia en Telegram (sin corchetes, bloque 2 botones, ForceReply peso y legacy)..."
+  );
+
+  // 22.1 Ningun boton en teclados persistentes ni inline contiene [ o ]
+  const patientBtnTexts = PATIENT_PERSISTENT_KEYBOARD.keyboard
+    .flat()
+    .map((b) => b.text);
+  const adminBtnTexts = ADMIN_PERSISTENT_KEYBOARD.keyboard
+    .flat()
+    .map((b) => b.text);
+  const sampleNotifId = "00000000-0000-0000-0000-000000000922";
+  const sampleClusterId = "00000000-0000-0000-0000-000000000923";
+  const clusterKb = TelegramNotificationService.buildClusterInlineKeyboard(
+    sampleNotifId,
+    sampleClusterId,
+    todayT21,
+    [
+      { intake_log_id: "00000000-0000-0000-0000-000000000924", medication_name: "Med A" },
+      { intake_log_id: "00000000-0000-0000-0000-000000000925", medication_name: "Med B" },
+      { intake_log_id: "00000000-0000-0000-0000-000000000926", medication_name: "Med C" },
+    ]
+  );
+  const clusterKbNoNotif = TelegramNotificationService.buildClusterInlineKeyboard(
+    null,
+    sampleClusterId,
+    todayT21
+  );
+  const restockKb = TelegramNotificationService.buildRestockInlineKeyboard(
+    valproato.id,
+    30
+  );
+  const weightKb = TelegramNotificationService.buildInlineKeyboard({
+    id: sampleNotifId,
+    source_type: "WEIGHT_REMINDER",
+    callback_action_payload: null,
+  });
+  const genericKb = TelegramNotificationService.buildInlineKeyboard({
+    id: sampleNotifId,
+    source_type: "CLINICAL_EVENT",
+    callback_action_payload: null,
+  });
+
+  const allButtonTexts = [
+    ...patientBtnTexts,
+    ...adminBtnTexts,
+    ...clusterKb.inline_keyboard.flat().map((b) => b.text),
+    ...clusterKbNoNotif.inline_keyboard.flat().map((b) => b.text),
+    ...restockKb.inline_keyboard.flat().map((b) => b.text),
+    ...weightKb.inline_keyboard.flat().map((b) => b.text),
+    ...genericKb.inline_keyboard.flat().map((b) => b.text),
+  ];
+  assert(
+    allButtonTexts.every((t) => !t.includes("[") && !t.includes("]")),
+    `T22.1: Ningun boton debe contener corchetes [ o ]. Encontrados: ${allButtonTexts.filter((t) => t.includes("[") || t.includes("]")).join(", ")}`
+  );
+  assert(
+    patientBtnTexts.includes("Registrar peso") &&
+      patientBtnTexts.includes("Tomas de hoy") &&
+      patientBtnTexts.includes("Próximas citas"),
+    "T22.1: PATIENT_PERSISTENT_KEYBOARD debe incluir 'Tomas de hoy', 'Registrar peso' y 'Próximas citas'"
+  );
+
+  // 22.2 Bloque con multiples medicinas tiene UNICAMENTE 2 botones en 1 fila (sin botones individuales)
+  assert(
+    clusterKb.inline_keyboard.length === 1 &&
+      clusterKb.inline_keyboard[0].length === 2 &&
+      clusterKb.inline_keyboard[0][0].text === "Confirmar" &&
+      clusterKb.inline_keyboard[0][0].callback_data ===
+        `ack_cluster:${sampleClusterId}:${todayT21}` &&
+      clusterKb.inline_keyboard[0][1].text === "Posponer (15 min)" &&
+      clusterKb.inline_keyboard[0][1].callback_data ===
+        `snooze:${sampleNotifId}:15`,
+    "T22.2: buildClusterInlineKeyboard debe tener exactamente 2 botones ('Confirmar' y 'Posponer (15 min)') en 1 fila"
+  );
+  assert(
+    clusterKbNoNotif.inline_keyboard.length === 1 &&
+      clusterKbNoNotif.inline_keyboard[0].length === 1 &&
+      clusterKbNoNotif.inline_keyboard[0][0].text === "Confirmar",
+    "T22.2: Sin notifId, buildClusterInlineKeyboard debe omitir el boton de posponer"
+  );
+
+  // Helper de pluralizacion y regla
+  assert(
+    formatHumanDose(1, "Tableta") === "1 tableta" &&
+      formatHumanDose(3, "Tableta") === "3 tabletas" &&
+      formatHumanDose(2, "Capsula") === "2 cápsulas" &&
+      formatIntakeRuleSuffix("NONE") === "" &&
+      formatIntakeRuleSuffix("WITH_FOOD") === " (con alimentos)",
+    "T22.2b: Helpers de dosis y regla deben pluralizar bien y omitir NONE"
+  );
+
+  // 22.3 WEIGHT_REMINDER despacha con un solo encabezado 'Control de peso' y boton 'Registrar peso' (weight_prompt:...)
+  await query(`DELETE FROM notification_queue WHERE source_type = 'WEIGHT_REMINDER'`);
+  await TelegramNotificationService.evaluateWeightReminderSchedule(middayNow, {
+    skipRecentWeightCheck: true,
+    skipExistingCheck: true,
+  });
+  const wrNotifRes = await query<{ id: string }>(
+    `SELECT id FROM notification_queue WHERE source_type = 'WEIGHT_REMINDER' LIMIT 1`
+  );
+  assert(wrNotifRes.rows.length === 1, "T22.3: Debe existir 1 alerta WEIGHT_REMINDER en cola");
+  const wrNotifId = wrNotifRes.rows[0].id;
+
+  const sentPayloads: Array<{ method: string; body: Record<string, unknown> }> = [];
+  const origFetch = globalThis.fetch;
+  const prevBotToken = process.env.TELEGRAM_BOT_TOKEN;
+  const prevWhSecretT22 = process.env.TELEGRAM_WEBHOOK_SECRET;
+  process.env.TELEGRAM_BOT_TOKEN = "123456:TEST_FAKE_TOKEN_T22";
+  process.env.TELEGRAM_WEBHOOK_SECRET = "test-secret-t22";
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const method = urlStr.split("/").pop() ?? "";
+    const parsedBody = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    sentPayloads.push({ method, body: parsedBody });
+    return new Response(
+      JSON.stringify({ ok: true, result: { message_id: 9000 + sentPayloads.length } }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  }) as typeof fetch;
+
+  try {
+    await TelegramNotificationService.dispatchDueQueueOnly();
+    const wrSend = sentPayloads.find(
+      (p) =>
+        p.method === "sendMessage" &&
+        String(p.body.text ?? "").includes("Control de peso")
+    );
+    assert(wrSend, "T22.3: Debe haberse despachado el mensaje de WEIGHT_REMINDER");
+    const wrText = String(wrSend.body.text ?? "");
+    const titleOccurrences = (wrText.match(/Control de peso/g) ?? []).length;
+    assert(
+      titleOccurrences === 1 && !wrText.includes("[") && !wrText.includes("----"),
+      `T22.3: WEIGHT_REMINDER no debe duplicar el encabezado 'Control de peso' (apariciones: ${titleOccurrences}): ${wrText}`
+    );
+    const wrMarkup = wrSend.body.reply_markup as {
+      inline_keyboard?: Array<Array<{ text: string; callback_data: string }>>;
+    };
+    assert(
+      wrMarkup?.inline_keyboard?.[0]?.[0]?.text === "Registrar peso" &&
+        wrMarkup?.inline_keyboard?.[0]?.[0]?.callback_data ===
+          `weight_prompt:${wrNotifId}`,
+      "T22.3: WEIGHT_REMINDER debe adjuntar boton 'Registrar peso' con callback weight_prompt:<id>"
+    );
+
+    // 22.4 Presionar weight_prompt:... responde con ForceReply
+    sentPayloads.length = 0;
+    const wpRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92201,
+        callback_query: {
+          id: "cq_t22_weight_prompt",
+          from: { id: 100100001 },
+          message: {
+            message_id: 501,
+            chat: { id: 100100001, type: "private" },
+            text: "Control de peso",
+          },
+          data: `weight_prompt:${wrNotifId}`,
+        },
+      },
+      "test-secret-t22"
+    );
+    assert(
+      wpRes.ok && wpRes.action === "weight_prompt",
+      "T22.4: Callback weight_prompt debe responder ok y action=weight_prompt"
+    );
+    const promptSend = sentPayloads.find((p) => p.method === "sendMessage");
+    const promptMarkup = promptSend?.body.reply_markup as { force_reply?: boolean } | undefined;
+    assert(
+      promptSend &&
+        String(promptSend.body.text ?? "") === WEIGHT_PROMPT_TEXT &&
+        promptMarkup?.force_reply === true,
+      "T22.4: weight_prompt debe enviar ForceReply con el texto esperado"
+    );
+
+    // Responder con "74,8 kg" via reply_to_message -> guarda en DB y marca alerta ACKNOWLEDGED
+    const invalidReply = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92202,
+        message: {
+          message_id: 502,
+          from: { id: 100100001 },
+          chat: { id: 100100001, type: "private" },
+          text: "no es un numero",
+          reply_to_message: {
+            message_id: 501,
+            text: WEIGHT_PROMPT_TEXT,
+          },
+        },
+      },
+      "test-secret-t22"
+    );
+    assert(
+      invalidReply.action === "weight_invalid",
+      "T22.4: Respuesta invalida al prompt de peso debe retornar action=weight_invalid"
+    );
+
+    const validReply = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92203,
+        message: {
+          message_id: 503,
+          from: { id: 100100001 },
+          chat: { id: 100100001, type: "private" },
+          text: "74,8 kg",
+          reply_to_message: {
+            message_id: 501,
+            text: WEIGHT_PROMPT_TEXT,
+          },
+        },
+      },
+      "test-secret-t22"
+    );
+    assert(
+      validReply.action === "weight_logged" &&
+        (validReply.statusHtml ?? "").includes("74.8 kg"),
+      "T22.4: Respuesta '74,8 kg' via ForceReply debe registrar 74.8 kg"
+    );
+
+    const wrAfterReply = await query<{ status: string }>(
+      `SELECT status FROM notification_queue WHERE id = $1::uuid`,
+      [wrNotifId]
+    );
+    const profAfterReply = await query<{ weight_kg: number }>(
+      `SELECT weight_kg::float8 AS weight_kg FROM patient_profile WHERE id = 1`
+    );
+    assert(
+      wrAfterReply.rows[0]?.status === "ACKNOWLEDGED" &&
+        Math.abs((profAfterReply.rows[0]?.weight_kg ?? 0) - 74.8) < 0.001,
+      "T22.4: Tras registrar peso via ForceReply, WEIGHT_REMINDER debe pasar a ACKNOWLEDGED y patient_profile.weight_kg a 74.8"
+    );
+
+    // Tambien via comando directo /peso 75.2
+    const cmdWeightRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92204,
+        message: {
+          message_id: 504,
+          from: { id: 100100001 },
+          chat: { id: 100100001, type: "private" },
+          text: "/peso 75.2",
+        },
+      },
+      "test-secret-t22"
+    );
+    const profAfterCmd = await query<{ weight_kg: number }>(
+      `SELECT weight_kg::float8 AS weight_kg FROM patient_profile WHERE id = 1`
+    );
+    assert(
+      cmdWeightRes.action === "weight_logged" &&
+        Math.abs((profAfterCmd.rows[0]?.weight_kg ?? 0) - 75.2) < 0.001,
+      "T22.4: /peso 75.2 debe actualizar patient_weight_logs y patient_profile.weight_kg a 75.2"
+    );
+
+    // Verificar snooze edita mensaje y limpia botones
+    const snoozeNotifRes = await query<{ id: string }>(
+      `INSERT INTO notification_queue (
+         source_type, source_id, stage, trigger_at, status,
+         title, message, callback_action_payload, idempotency_key
+       ) VALUES (
+         'MEDICATION_INTAKE', $1::uuid, 'EXACT_TIME', NOW(), 'SENT',
+         'Medicamentos de las 21:00', 'Lista', 'ack_cluster:test', 'T22_SNOOZE_TEST'
+       ) RETURNING id`,
+      [sampleClusterId]
+    );
+    sentPayloads.length = 0;
+    const snoozeRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92205,
+        callback_query: {
+          id: "cq_t22_snooze",
+          from: { id: 100100001 },
+          message: {
+            message_id: 505,
+            chat: { id: 100100001, type: "private" },
+            text: "Medicamentos de las 21:00",
+          },
+          data: `snooze:${snoozeNotifRes.rows[0].id}:15`,
+        },
+      },
+      "test-secret-t22"
+    );
+    const editCall = sentPayloads.find((p) => p.method === "editMessageText");
+    const ansCall = sentPayloads.find((p) => p.method === "answerCallbackQuery");
+    assert(
+      snoozeRes.action === "snooze" &&
+        String(ansCall?.body.text ?? "") === "Recordatorio pospuesto 15 minutos." &&
+        String(editCall?.body.text ?? "").includes("Pospuesto 15 minutos.") &&
+        Array.isArray((editCall?.body.reply_markup as { inline_keyboard?: unknown[] })?.inline_keyboard) &&
+        (editCall?.body.reply_markup as { inline_keyboard: unknown[] }).inline_keyboard.length === 0,
+      "T22.4b: snooze debe editar el mensaje agregando 'Pospuesto 15 minutos.' y limpiar botones"
+    );
+    await query(`DELETE FROM notification_queue WHERE id = $1::uuid`, [snoozeNotifRes.rows[0].id]);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevBotToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = prevBotToken;
+    if (prevWhSecretT22 === undefined) delete process.env.TELEGRAM_WEBHOOK_SECRET;
+    else process.env.TELEGRAM_WEBHOOK_SECRET = prevWhSecretT22;
+  }
+
+  // Limpiar logs temporales de T22
+  await query(`DELETE FROM patient_weight_logs WHERE recorded_date_local = $1::date`, [todayT21]);
+  await query(`DELETE FROM notification_queue WHERE source_type = 'WEIGHT_REMINDER'`);
+
+  // 22.5 Compatibilidad hacia atras: botones legacy con corchetes siguen enrutando correctamente
+  const legacyTomas = await TelegramNotificationService.handleWebhookUpdate(
+    {
+      update_id: 92210,
+      message: {
+        message_id: 601,
+        from: { id: 100100001 },
+        chat: { id: 100100001, type: "private" },
+        text: "[ Tomas de Hoy ]",
+      },
+    },
+    null,
+    { skipSecretCheck: true }
+  );
+  const legacyCitas = await TelegramNotificationService.handleWebhookUpdate(
+    {
+      update_id: 92211,
+      message: {
+        message_id: 602,
+        from: { id: 100100001 },
+        chat: { id: 100100001, type: "private" },
+        text: "[ Proximas Citas ]",
+      },
+    },
+    null,
+    { skipSecretCheck: true }
+  );
+  assert(
+    legacyTomas.action === "tomas_hoy" &&
+      legacyCitas.action === "citas" &&
+      !(legacyCitas.statusHtml ?? "").includes("----"),
+    "T22.5: Botones legacy '[ Tomas de Hoy ]' y '[ Proximas Citas ]' deben seguir enrutando correctamente"
+  );
+
+  console.log(
+    "  OK: Botones sin corchetes, bloques 2 botones, WEIGHT_REMINDER sin duplicado, ForceReply peso, snooze y compatibilidad legacy verificados."
+  );
+
   await closeDbForTests();
   console.log(
-    "\n=== TODAS LAS PRUEBAS (T1 - T21) PASARON EXITOSAMENTE ==="
+    "\n=== TODAS LAS PRUEBAS (T1 - T22) PASARON EXITOSAMENTE ==="
   );
 }
 

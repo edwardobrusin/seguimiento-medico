@@ -912,12 +912,14 @@ export function TelegramConfigView({
         <div className="flex flex-wrap gap-2">
           {[
             ["/start", "Menu / Teclado"],
-            ["/medicinas", "Tomas de Hoy"],
-            ["/restock", "Registrar Restock"],
-            ["/citas", "Proximas Citas"],
-            ["/inventario", "Inventario"],
-            ["/reporte", "Reporte Semanal (Solo Admin)"],
-            ["/cambios", "Cambios Paciente (Solo Admin)"],
+            ["/tomas", "Tomas de hoy"],
+            ["/peso", "Prompt de peso"],
+            ["/peso 75.5", "Registrar peso (75.5 kg)"],
+            ["/restock", "Registrar restock"],
+            ["/citas", "Próximas citas"],
+            ["/estado", "Estado de inventario"],
+            ["/reporte", "Reporte semanal (Solo Admin)"],
+            ["/cambios", "Cambios recientes (Solo Admin)"],
           ].map(([cmd, label]) => (
             <button
               key={cmd}

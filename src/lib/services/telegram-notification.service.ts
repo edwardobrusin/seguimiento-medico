@@ -23,8 +23,9 @@ import { GovernanceAuditService } from "./governance-audit.service";
 
 export const PATIENT_PERSISTENT_KEYBOARD = {
   keyboard: [
-    [{ text: "[ Tomas de Hoy ]" }, { text: "[ Registrar Restock ]" }],
-    [{ text: "[ Proximas Citas ]" }, { text: "[ Estado de Inventario ]" }],
+    [{ text: "Tomas de hoy" }, { text: "Registrar peso" }],
+    [{ text: "Registrar restock" }, { text: "Próximas citas" }],
+    [{ text: "Estado de inventario" }],
   ],
   resize_keyboard: true,
   is_persistent: true,
@@ -32,12 +33,141 @@ export const PATIENT_PERSISTENT_KEYBOARD = {
 
 export const ADMIN_PERSISTENT_KEYBOARD = {
   keyboard: [
-    [{ text: "[ Estado General ]" }, { text: "[ Reporte Semanal ]" }],
-    [{ text: "[ Proximas Citas ]" }, { text: "[ Cambios Recientes ]" }],
+    [{ text: "Estado general" }, { text: "Reporte semanal" }],
+    [{ text: "Próximas citas" }, { text: "Cambios recientes" }],
   ],
   resize_keyboard: true,
   is_persistent: true,
 };
+
+export const WEIGHT_PROMPT_TEXT =
+  "Escribe tu peso de hoy en kilogramos (por ejemplo: 74.5).";
+
+export const WEIGHT_INVALID_TEXT =
+  "No pude leer ese número. Escribe solo tu peso en kilogramos, por ejemplo: 74.5.";
+
+export const WEIGHT_FORCE_REPLY_MARKUP: ForceReplyMarkup = {
+  force_reply: true,
+  input_field_placeholder: "Ej. 74.5",
+  selective: true,
+};
+
+function stripAccents(value: string): string {
+  return value.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+}
+
+export function normalizeTelegramButtonText(text: string): string {
+  return stripAccents(text)
+    .replace(/[\[\]]/g, " ")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const PRESENTATION_INFLECTIONS: Record<string, [string, string]> = {
+  tableta: ["tableta", "tabletas"],
+  tabletas: ["tableta", "tabletas"],
+  comprimido: ["comprimido", "comprimidos"],
+  comprimidos: ["comprimido", "comprimidos"],
+  capsula: ["cápsula", "cápsulas"],
+  capsulas: ["cápsula", "cápsulas"],
+  unidad: ["unidad", "unidades"],
+  unidades: ["unidad", "unidades"],
+  gota: ["gota", "gotas"],
+  gotas: ["gota", "gotas"],
+  ampolleta: ["ampolleta", "ampolletas"],
+  ampolletas: ["ampolleta", "ampolletas"],
+  inyeccion: ["inyección", "inyecciones"],
+  inyecciones: ["inyección", "inyecciones"],
+  sobre: ["sobre", "sobres"],
+  sobres: ["sobre", "sobres"],
+  gragea: ["gragea", "grageas"],
+  grageas: ["gragea", "grageas"],
+  pastilla: ["pastilla", "pastillas"],
+  pastillas: ["pastilla", "pastillas"],
+  dosis: ["dosis", "dosis"],
+  parche: ["parche", "parches"],
+  parches: ["parche", "parches"],
+  cucharada: ["cucharada", "cucharadas"],
+  cucharadas: ["cucharada", "cucharadas"],
+  ml: ["ml", "ml"],
+  mg: ["mg", "mg"],
+  g: ["g", "g"],
+  ui: ["UI", "UI"],
+};
+
+export function formatHumanDose(
+  quantity: number,
+  presentation: string
+): string {
+  const num = Number(quantity);
+  const qtyText = Number.isFinite(num)
+    ? String(Number(num.toFixed(2)))
+    : String(quantity);
+  const rawPres = presentation.trim();
+  const key = stripAccents(rawPres).toLowerCase();
+  const pair = PRESENTATION_INFLECTIONS[key];
+  if (pair) {
+    return `${qtyText} ${num === 1 ? pair[0] : pair[1]}`;
+  }
+  return rawPres ? `${qtyText} ${rawPres}` : qtyText;
+}
+
+export function formatIntakeRuleSuffix(
+  rule: IntakeConstraint | string | null | undefined
+): string {
+  if (!rule) return "";
+  const raw = String(rule).trim();
+  if (!raw) return "";
+  const key = stripAccents(raw).toLowerCase().replace(/\s+/g, " ");
+  if (key === "none" || key === "sin restriccion") {
+    return "";
+  }
+  if (key === "fasting" || key === "en ayunas") {
+    return " (en ayunas)";
+  }
+  if (key === "with_food" || key === "con alimentos") {
+    return " (con alimentos)";
+  }
+  if (key === "separate_from_others" || key === "separado de otros") {
+    return " (separado de otros)";
+  }
+  if (key === "antes de dormir") {
+    return " (antes de dormir)";
+  }
+  if (key === "despues de comer") {
+    return " (después de comer)";
+  }
+  return ` (${raw.toLowerCase()})`;
+}
+
+export function parseWeightInput(rawText: string): number | null {
+  const cleaned = rawText
+    .trim()
+    .replace(/^\/peso(?:@[a-zA-Z0-9_]+)?\s*/i, "")
+    .replace(/\s*(?:kilogramos|kilogramo|kilos|kilo|kg)\.?\s*$/i, "")
+    .replace(/,/g, ".")
+    .trim();
+
+  if (!/^\d+(?:\.\d+)?$/.test(cleaned)) {
+    return null;
+  }
+
+  const parsed = Number(cleaned);
+  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 500) {
+    return null;
+  }
+  return Number(parsed.toFixed(2));
+}
+
+function isWeightPromptReply(replyText: string | undefined): boolean {
+  if (!replyText) return false;
+  const normalized = stripAccents(replyText).toLowerCase();
+  return (
+    normalized.includes("peso de hoy en kilogramos") ||
+    normalized.includes("peso en kilogramos")
+  );
+}
 
 const ADMIN_TELEGRAM_ROLES = new Set([
   "ADMIN",
@@ -68,6 +198,10 @@ export interface TelegramUpdatePayload {
       type?: string;
     };
     text?: string;
+    reply_to_message?: {
+      message_id?: number;
+      text?: string;
+    };
   };
   callback_query?: {
     id: string;
@@ -152,13 +286,23 @@ interface InlineKeyboardMarkup {
   inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
 }
 
+interface ForceReplyMarkup {
+  force_reply: true;
+  input_field_placeholder?: string;
+  selective?: boolean;
+}
+
 type TelegramReplyMarkup =
   | InlineKeyboardMarkup
+  | ForceReplyMarkup
   | typeof PATIENT_PERSISTENT_KEYBOARD
   | typeof ADMIN_PERSISTENT_KEYBOARD;
 
 interface ClusterStateItem {
   name: string;
+  quantity: number;
+  presentation: string;
+  intake_rule: IntakeConstraint;
   dose: string;
   ruleLabel: string;
   status: IntakeStatus;
@@ -525,82 +669,90 @@ export class TelegramNotificationService {
     label: string,
     timeHHMM: string,
     items: Array<{ name: string; dose: string; ruleLabel: string }>,
-    statusLabel: string
+    statusLabel?: string
   ): string {
-    const headerTitle = (label.trim() || "BLOQUE DE MEDICACION").toUpperCase();
-    const itemLines = items.map(
-      (item, idx) =>
-        `<b>${idx + 1}. ${escapeHtml(item.name)}</b> | Dosis: ${escapeHtml(item.dose)} | Regla: ${escapeHtml(item.ruleLabel)}`
-    );
-    return [
-      `<b>[${escapeHtml(headerTitle)} - ${escapeHtml(timeHHMM)}]</b>`,
-      "----------------------------------------",
-      ...itemLines,
-      "----------------------------------------",
-      `Estado: ${escapeHtml(statusLabel.trim() || "PENDIENTE DE CONFIRMACION")}`,
-    ].join("\n");
+    const isSingle =
+      items.length === 1 &&
+      /individual|dedicado/i.test(label);
+    const heading = isSingle
+      ? `Medicamento de las ${escapeHtml(timeHHMM)}`
+      : `Medicamentos de las ${escapeHtml(timeHHMM)}`;
+    const itemLines = items.map((item) => {
+      const ruleSuffix = formatIntakeRuleSuffix(item.ruleLabel);
+      return `- ${escapeHtml(item.name)}: ${escapeHtml(item.dose)}${escapeHtml(ruleSuffix)}`;
+    });
+    const parts = [`<b>${heading}</b>`, "", ...itemLines];
+    const cleanFooter = (statusLabel ?? "").trim();
+    if (
+      cleanFooter &&
+      !/^pendiente/i.test(stripAccents(cleanFooter))
+    ) {
+      parts.push("", escapeHtml(cleanFooter));
+    }
+    return parts.join("\n");
   }
 
   static formatClusterStateHtml(
     label: string,
     timeHHMM: string,
     items: Array<{ name: string; dose: string; ruleLabel: string; status: string }>,
-    footerStatus: string
+    footerStatus?: string
   ): string {
-    const headerTitle = (label.trim() || "BLOQUE DE MEDICACION").toUpperCase();
-    const itemLines = items.map((item, idx) => {
-      const statusTag =
+    const isSingle =
+      items.length === 1 &&
+      /individual|dedicado/i.test(label);
+    const heading = isSingle
+      ? `Medicamento de las ${escapeHtml(timeHHMM)}`
+      : `Medicamentos de las ${escapeHtml(timeHHMM)}`;
+    const itemLines = items.map((item) => {
+      const ruleSuffix = formatIntakeRuleSuffix(item.ruleLabel);
+      const statusSuffix =
         item.status === "TAKEN"
-          ? "[CONFIRMADO]"
+          ? " (confirmado)"
           : item.status === "DELAYED"
-          ? "[POSPUESTO]"
+          ? " (pospuesto)"
           : item.status === "SKIPPED"
-          ? "[OMITIDO]"
-          : "[PENDIENTE]";
-      return `<code>${statusTag}</code> <b>${idx + 1}. ${escapeHtml(item.name)}</b> | Dosis: ${escapeHtml(item.dose)} | Regla: ${escapeHtml(item.ruleLabel)}`;
+          ? " (omitido)"
+          : "";
+      const showStatusTag =
+        item.status !== "PENDING" &&
+        !(/^confirmad/i.test((footerStatus ?? "").trim()) && !/parcial/i.test(footerStatus ?? ""));
+      return `- ${escapeHtml(item.name)}: ${escapeHtml(item.dose)}${escapeHtml(ruleSuffix)}${showStatusTag ? statusSuffix : ""}`;
     });
 
-    return [
-      `<b>[${escapeHtml(headerTitle)} - ${escapeHtml(timeHHMM)}]</b>`,
-      "----------------------------------------",
-      ...itemLines,
-      "----------------------------------------",
-      `Estado: ${escapeHtml(footerStatus.trim() || "PENDIENTE DE CONFIRMACION")}`,
-    ].join("\n");
+    const parts = [`<b>${heading}</b>`, "", ...itemLines];
+    const cleanFooter = (footerStatus ?? "").trim();
+    if (
+      cleanFooter &&
+      !/^pendiente/i.test(stripAccents(cleanFooter))
+    ) {
+      parts.push("", escapeHtml(cleanFooter));
+    }
+    return parts.join("\n");
   }
 
   static buildClusterInlineKeyboard(
-    notifId: string,
+    notifId: string | null,
     clusterId: string,
     dateStr: string,
-    pendingItems: Array<{ intake_log_id: string; medication_name: string }>
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    _pendingItems?: Array<{ intake_log_id: string; medication_name: string }>
   ): InlineKeyboardMarkup {
-    const itemRows = pendingItems.map((item) => [
+    const row: Array<{ text: string; callback_data: string }> = [
       {
-        text: `[ Tomar: ${item.medication_name.slice(0, 28)} ]`,
-        callback_data: truncateCallbackData(`ack_log:${item.intake_log_id}`),
+        text: "Confirmar",
+        callback_data: truncateCallbackData(
+          `ack_cluster:${clusterId}:${dateStr}`
+        ),
       },
-    ]);
-
-    return {
-      inline_keyboard: [
-        [
-          {
-            text: "[ Confirmar Bloque Completo ]",
-            callback_data: truncateCallbackData(
-              `ack_cluster:${clusterId}:${dateStr}`
-            ),
-          },
-        ],
-        ...itemRows,
-        [
-          {
-            text: "[ Posponer Bloque 15 min ]",
-            callback_data: truncateCallbackData(`snooze:${notifId}:15`),
-          },
-        ],
-      ],
-    };
+    ];
+    if (notifId) {
+      row.push({
+        text: "Posponer (15 min)",
+        callback_data: truncateCallbackData(`snooze:${notifId}:15`),
+      });
+    }
+    return { inline_keyboard: [row] };
   }
 
   static buildRestockInlineKeyboard(
@@ -612,11 +764,11 @@ export class TelegramNotificationService {
       inline_keyboard: [
         [
           {
-            text: `[ +1 Envase/Caja (+${pkg}) ]`,
+            text: `+1 envase (+${pkg})`,
             callback_data: truncateCallbackData(`restock_add:${medId}:${pkg}`),
           },
           {
-            text: `[ +2 Envases/Cajas (+${pkg * 2}) ]`,
+            text: `+2 envases (+${pkg * 2})`,
             callback_data: truncateCallbackData(
               `restock_add:${medId}:${pkg * 2}`
             ),
@@ -624,11 +776,11 @@ export class TelegramNotificationService {
         ],
         [
           {
-            text: "[ +10 Unidades ]",
+            text: "+10 unidades",
             callback_data: truncateCallbackData(`restock_add:${medId}:10`),
           },
           {
-            text: "[ +5 Unidades ]",
+            text: "+5 unidades",
             callback_data: truncateCallbackData(`restock_add:${medId}:5`),
           },
         ],
@@ -650,12 +802,25 @@ export class TelegramNotificationService {
         inline_keyboard: [
           [
             {
-              text: "[ Confirmar Bloque Tomado ]",
+              text: "Confirmar",
               callback_data: ackCallback,
             },
             {
-              text: "[ Posponer 15 min ]",
+              text: "Posponer (15 min)",
               callback_data: truncateCallbackData(`snooze:${notif.id}:15`),
+            },
+          ],
+        ],
+      };
+    }
+
+    if (notif.source_type === "WEIGHT_REMINDER") {
+      return {
+        inline_keyboard: [
+          [
+            {
+              text: "Registrar peso",
+              callback_data: truncateCallbackData(`weight_prompt:${notif.id}`),
             },
           ],
         ],
@@ -666,12 +831,28 @@ export class TelegramNotificationService {
       inline_keyboard: [
         [
           {
-            text: "[ Confirmar Recepcion ]",
+            text: "Entendido",
             callback_data: ackCallback,
           },
         ],
       ],
     };
+  }
+
+  private static async sendWeightPrompt(
+    botToken: string | null,
+    chatId: string | number,
+    text: string = WEIGHT_PROMPT_TEXT,
+    simOffset = 0
+  ): Promise<{ text: string; replyMarkup: ForceReplyMarkup; ref: DeliveredMessageRef | null }> {
+    const ref = await sendTelegramMessageSafe(
+      botToken,
+      chatId,
+      text,
+      WEIGHT_FORCE_REPLY_MARKUP,
+      simOffset
+    );
+    return { text, replyMarkup: WEIGHT_FORCE_REPLY_MARKUP, ref };
   }
 
   private static async getClusterStateForDate(
@@ -723,8 +904,11 @@ export class TelegramNotificationService {
     for (const row of res.rows) {
       items.push({
         name: row.med_name,
-        dose: `${row.quantity_deducted} ${row.presentation}`,
-        ruleLabel: INTAKE_RULE_LABEL[row.intake_rule],
+        quantity: row.quantity_deducted,
+        presentation: row.presentation,
+        intake_rule: row.intake_rule,
+        dose: formatHumanDose(row.quantity_deducted, row.presentation),
+        ruleLabel: row.intake_rule,
         status: row.status,
       });
       if (row.status === "PENDING") {
@@ -1042,9 +1226,8 @@ export class TelegramNotificationService {
     }
 
     const messageHtml =
-      `<b>[RECORDATORIO SEMANAL DE PESO]</b>\n` +
-      `No hay un registro de peso en los ultimos 7 dias.\n` +
-      `Puedes actualizar tu peso de hoy desde la seccion <b>Expediente</b> de la aplicacion.`;
+      `<b>Control de peso</b>\n\n` +
+      `No hay registro de peso en los últimos 7 días. Si ya te pesaste, puedes anotarlo aquí mismo.`;
 
     const insRes = await query<{ id: string }>(
       `INSERT INTO notification_queue (
@@ -1058,7 +1241,7 @@ export class TelegramNotificationService {
        RETURNING id`,
       [
         WEIGHT_REMINDER_SOURCE_UUID,
-        `[RECORDATORIO SEMANAL DE PESO - ${parts.isoWeekKey}]`,
+        `Control de peso (${parts.isoWeekKey})`,
         messageHtml,
         truncateCallbackData(`ack_notif:${idempotencyKey}`),
         idempotencyKey,
@@ -1770,7 +1953,8 @@ export class TelegramNotificationService {
       let htmlBody =
         notif.source_type === "WEEKLY_REPORT" ||
         notif.source_type === "MISSED_INTAKE_ALERT" ||
-        notif.source_type === "PATIENT_CHANGE_ALERT"
+        notif.source_type === "PATIENT_CHANGE_ALERT" ||
+        notif.source_type === "WEIGHT_REMINDER"
           ? notif.message
           : `<b>${escapeHtml(notif.title)}</b>\n${notif.message}`;
       let replyMarkup: InlineKeyboardMarkup;
@@ -1826,32 +2010,32 @@ export class TelegramNotificationService {
 
           const hhmm = singleRow.effective_time.slice(0, 5);
           htmlBody = this.formatClusterStateHtml(
-            "Toma en Horario Dedicado",
+            "Medicamento individual",
             hhmm,
             [
               {
                 name: singleRow.med_name,
-                dose: `${singleRow.quantity_deducted} ${singleRow.presentation}`,
-                ruleLabel: INTAKE_RULE_LABEL[singleRow.intake_rule],
+                dose: formatHumanDose(
+                  singleRow.quantity_deducted,
+                  singleRow.presentation
+                ),
+                ruleLabel: singleRow.intake_rule,
                 status: singleRow.status,
               },
-            ],
-            "PENDIENTE DE CONFIRMACION"
+            ]
           );
           updatedMessageText = htmlBody;
           replyMarkup = {
             inline_keyboard: [
               [
                 {
-                  text: `[ Tomar: ${singleRow.med_name.slice(0, 28)} ]`,
+                  text: "Confirmar",
                   callback_data: truncateCallbackData(
                     `ack_log:${singleRow.intake_log_id}`
                   ),
                 },
-              ],
-              [
                 {
-                  text: "[ Posponer 15 min ]",
+                  text: "Posponer (15 min)",
                   callback_data: truncateCallbackData(`snooze:${notif.id}:15`),
                 },
               ],
@@ -1889,8 +2073,8 @@ export class TelegramNotificationService {
 
           const footerStatus =
             clusterState.takenCount > 0
-              ? `CONFIRMADO PARCIAL (${clusterState.takenCount}/${clusterState.totalCount})`
-              : "PENDIENTE DE CONFIRMACION";
+              ? `Confirmado parcialmente (${clusterState.takenCount}/${clusterState.totalCount}).`
+              : "";
 
           htmlBody = this.formatClusterStateHtml(
             clusterState.label,
@@ -2041,7 +2225,7 @@ export class TelegramNotificationService {
     return { dispatched, failed, mode, errors: failureDetails };
   }
 
-  static async generateEstadoHtml(): Promise<string> {
+  static async generateEstadoHtml(isPatient = false): Promise<string> {
     const todayStr = getClinicalDateParts("America/Mexico_City").dateStr;
     const { DoseClusteringService } = await import(
       "./dose-clustering.service"
@@ -2177,6 +2361,79 @@ export class TelegramNotificationService {
     const eventsRes = { rows: payload.events ?? [] };
     const topicsRes = { rows: payload.topics ?? [] };
 
+    if (isPatient) {
+      const patientBlocks = new Map<
+        string,
+        { timeHHMM: string; items: string[] }
+      >();
+      for (const row of pendingRes.rows) {
+        const key = row.cluster_id ?? "UNCLUSTERED";
+        const timeHHMM = (row.anchor_time ?? "00:00").slice(0, 5);
+        const existing = patientBlocks.get(key) ?? { timeHHMM, items: [] };
+        const doseText = formatHumanDose(
+          row.quantity_deducted,
+          row.presentation
+        );
+        const ruleSuffix = formatIntakeRuleSuffix(row.intake_rule);
+        existing.items.push(
+          `- ${escapeHtml(row.med_name)}: ${escapeHtml(doseText)}${escapeHtml(ruleSuffix)}`
+        );
+        patientBlocks.set(key, existing);
+      }
+
+      const pLines: string[] = ["<b>Estado de inventario</b>"];
+
+      if (lowStockRes.rows.length > 0) {
+        pLines.push("", "<b>Por agotarse</b>");
+        for (const med of lowStockRes.rows) {
+          const stockText = formatHumanDose(
+            med.current_stock,
+            med.presentation
+          );
+          pLines.push(
+            `- ${escapeHtml(med.name)}: ${escapeHtml(stockText)} (${med.days_of_supply_remaining} días estimados)`
+          );
+        }
+      } else {
+        pLines.push("", "Todos los medicamentos con stock registrado tienen cobertura suficiente.");
+      }
+
+      if (pendingDataRes.rows.length > 0) {
+        pLines.push("", "<b>Datos por completar</b>");
+        for (const pm of pendingDataRes.rows) {
+          const missing: string[] = [];
+          if (pm.current_stock === null) missing.push("stock");
+          if (pm.package_price === null) missing.push("precio");
+          if (pm.units_per_package === null) missing.push("unidades por envase");
+          pLines.push(
+            `- ${escapeHtml(pm.name)}: falta ${escapeHtml(missing.join(", "))}`
+          );
+        }
+      }
+
+      if (patientBlocks.size > 0) {
+        pLines.push("", "<b>Tomas pendientes hoy</b>");
+        for (const block of patientBlocks.values()) {
+          pLines.push(`${escapeHtml(block.timeHHMM)}`);
+          pLines.push(...block.items);
+        }
+      }
+
+      if (eventsRes.rows.length > 0) {
+        pLines.push("", "<b>Próximas citas</b>");
+        for (const evt of eventsRes.rows) {
+          const spec = evt.specialist_or_center
+            ? ` (${escapeHtml(evt.specialist_or_center)})`
+            : "";
+          pLines.push(
+            `- ${escapeHtml(evt.title)}: ${escapeHtml(evt.event_datetime_local)}${spec}`
+          );
+        }
+      }
+
+      return pLines.join("\n");
+    }
+
     const groupedBlocks = new Map<
       string,
       { label: string; timeHHMM: string; items: string[] }
@@ -2307,8 +2564,8 @@ export class TelegramNotificationService {
     if (clusterState.pendingItems.length > 0) {
       const footerStatus =
         clusterState.takenCount > 0
-          ? `CONFIRMADO PARCIAL (${clusterState.takenCount}/${clusterState.totalCount})`
-          : "PENDIENTE DE CONFIRMACION";
+          ? `Confirmado parcialmente (${clusterState.takenCount}/${clusterState.totalCount}).`
+          : "";
 
       syncedHtml = this.formatClusterStateHtml(
         clusterState.label,
@@ -2330,12 +2587,13 @@ export class TelegramNotificationService {
         [notif.id, syncedHtml]
       );
     } else {
-      syncedHtml = `${this.formatClusterStateHtml(
+      const hhmm = formatLocalHHMM();
+      syncedHtml = this.formatClusterStateHtml(
         clusterState.label,
         clusterState.timeHHMM,
         clusterState.items,
-        "CONFIRMADO"
-      )}\n<code>[ACTUALIZADO DESDE EL PANEL WEB]</code>`;
+        `Confirmado a las ${hhmm}.`
+      );
       replyMarkup = { inline_keyboard: [] };
 
       await query(
@@ -2490,13 +2748,13 @@ export class TelegramNotificationService {
       };
 
       if (chatType && chatType !== "private") {
-        await answerSafe("[ACCESO RESTRINGIDO] Solo chats privados.");
+        await answerSafe("Este bot solo funciona en chats privados.");
         return {
           ok: true,
           action: "unauthorized_chat",
-          message: "[ACCESO RESTRINGIDO] Chats grupales o canales no permitidos.",
+          message: "Chats grupales o canales no permitidos.",
           statusHtml:
-            "<b>[ACCESO RESTRINGIDO]</b> Este bot opera unicamente en chats privados.",
+            "Este bot funciona únicamente en chats privados.",
         };
       }
 
@@ -2504,13 +2762,13 @@ export class TelegramNotificationService {
 
       if (!senderRec) {
         const restrictedHtml =
-          "<b>[ACCESO RESTRINGIDO]</b> Tu cuenta no esta autorizada en este sistema.";
-        await answerSafe("Tu cuenta no esta autorizada en este sistema.");
+          "Tu cuenta no está autorizada en este sistema.";
+        await answerSafe("Tu cuenta no está autorizada en este sistema.");
         return {
           ok: true,
           action: "unauthorized_chat",
           message:
-            "[ACCESO RESTRINGIDO] Chat ID no registrado o inactivo en telegram_recipients.",
+            "Chat ID no registrado o inactivo en telegram_recipients.",
           statusHtml: restrictedHtml,
         };
       }
@@ -2547,7 +2805,7 @@ export class TelegramNotificationService {
         const dateStr = parts[2];
 
         if (!UUID_REGEX.test(clusterId) || !DATE_STR_REGEX.test(dateStr)) {
-          await answerSafe("[ERROR] Identificador de bloque invalido.");
+          await answerSafe("Identificador de bloque inválido.");
           return {
             ok: true,
             action: "ignored",
@@ -2591,15 +2849,15 @@ export class TelegramNotificationService {
           dateStr
         );
         const statusHtml = clusterState
-          ? `${this.formatClusterStateHtml(
+          ? this.formatClusterStateHtml(
               clusterState.label,
               clusterState.timeHHMM,
               clusterState.items,
-              "CONFIRMADO"
-            )}\n<code>[CONFIRMADO VIA TELEGRAM - ${hhmm}]</code>`
+              `Confirmado a las ${hhmm}.`
+            )
           : `${escapeHtml(
-              cq.message?.text ?? "[BLOQUE DE MEDICACION]"
-            )}\n<code>[CONFIRMADO VIA TELEGRAM - ${hhmm}]</code>`;
+              cq.message?.text ?? "Medicamentos"
+            )}\n\nConfirmado a las ${hhmm}.`;
 
         await query(
           `UPDATE notification_queue
@@ -2611,11 +2869,11 @@ export class TelegramNotificationService {
         );
 
         await editCurrentMessageSafe(statusHtml, { inline_keyboard: [] });
-        await answerSafe("[CONFIRMADO] Bloque registrado como tomado.");
+        await answerSafe("Bloque confirmado.");
         return {
           ok: true,
           action: "ack_cluster",
-          message: `[CONFIRMADO] Bloque ${clusterId} (${dateStr}) confirmado (${result.updatedCount} tomas actualizadas).`,
+          message: `Bloque ${clusterId} (${dateStr}) confirmado (${result.updatedCount} tomas actualizadas).`,
           statusHtml,
         };
       }
@@ -2623,7 +2881,7 @@ export class TelegramNotificationService {
       if (prefix === "ack_log" && parts[1]) {
         const intakeLogId = parts[1];
         if (!UUID_REGEX.test(intakeLogId)) {
-          await answerSafe("[ERROR] Identificador de toma invalido.");
+          await answerSafe("Identificador de toma inválido.");
           return {
             ok: true,
             action: "ignored",
@@ -2663,7 +2921,7 @@ export class TelegramNotificationService {
         }
 
         if (!logMeta) {
-          await answerSafe("[INFO] Registro de toma no encontrado.");
+          await answerSafe("No se encontró ese registro de toma.");
           return {
             ok: true,
             action: "ignored",
@@ -2673,7 +2931,9 @@ export class TelegramNotificationService {
 
         if (!logMeta.cluster_id) {
           const hhmm = formatLocalHHMM();
-          const statusHtml = `<b>[TOMA INDIVIDUAL CONFIRMADA]</b>\n<code>[CONFIRMADO VIA TELEGRAM - ${hhmm}]</code>`;
+          const statusHtml = cq.message?.text
+            ? `${escapeHtml(cq.message.text)}\n\nConfirmado a las ${hhmm}.`
+            : `<b>Toma confirmada</b>\n\nConfirmado a las ${hhmm}.`;
           await query(
             `UPDATE notification_queue
              SET status = 'ACKNOWLEDGED',
@@ -2690,13 +2950,13 @@ export class TelegramNotificationService {
           await editCurrentMessageSafe(statusHtml, { inline_keyboard: [] });
           await answerSafe(
             wasNewlyTaken
-              ? "[CONFIRMADO] Toma registrada."
-              : "[INFO] Toma ya registrada previamente."
+              ? "Toma confirmada."
+              : "Esa toma ya estaba registrada."
           );
           return {
             ok: true,
             action: "ack_log_completed",
-            message: `[CONFIRMADO] Toma ${intakeLogId} confirmada.`,
+            message: `Toma ${intakeLogId} confirmada.`,
             statusHtml,
           };
         }
@@ -2719,7 +2979,7 @@ export class TelegramNotificationService {
         ]);
 
         if (!clusterState) {
-          await answerSafe("[INFO] Bloque de toma sincronizado.");
+          await answerSafe("Bloque de tomas actualizado.");
           return {
             ok: true,
             action: "ignored",
@@ -2732,8 +2992,8 @@ export class TelegramNotificationService {
         if (clusterState.pendingItems.length > 0) {
           const footerStatus =
             clusterState.takenCount > 0
-              ? `CONFIRMADO PARCIAL (${clusterState.takenCount}/${clusterState.totalCount})`
-              : "PENDIENTE DE CONFIRMACION";
+              ? `Confirmado parcialmente (${clusterState.takenCount}/${clusterState.totalCount}).`
+              : "";
 
           const statusHtml = this.formatClusterStateHtml(
             clusterState.label,
@@ -2760,25 +3020,25 @@ export class TelegramNotificationService {
           await editCurrentMessageSafe(statusHtml, replyMarkup);
           await answerSafe(
             wasNewlyTaken
-              ? "[CONFIRMADO] Toma registrada. Quedan tomas pendientes en el bloque."
-              : "[INFO] Toma ya registrada. Bloque sincronizado."
+              ? "Toma confirmada. Quedan tomas pendientes en el bloque."
+              : "Esa toma ya estaba registrada."
           );
 
           return {
             ok: true,
             action: "ack_log_partial",
-            message: `[PARCIAL] Toma ${intakeLogId} confirmada (${clusterState.takenCount}/${clusterState.totalCount}).`,
+            message: `Toma ${intakeLogId} confirmada (${clusterState.takenCount}/${clusterState.totalCount}).`,
             statusHtml,
           };
         }
 
         const hhmm = formatLocalHHMM();
-        const statusHtml = `${this.formatClusterStateHtml(
+        const statusHtml = this.formatClusterStateHtml(
           clusterState.label,
           clusterState.timeHHMM,
           clusterState.items,
-          "CONFIRMADO"
-        )}\n<code>[CONFIRMADO VIA TELEGRAM - ${hhmm}]</code>`;
+          `Confirmado a las ${hhmm}.`
+        );
 
         await query(
           `UPDATE notification_queue
@@ -2797,20 +3057,36 @@ export class TelegramNotificationService {
         );
 
         await editCurrentMessageSafe(statusHtml, { inline_keyboard: [] });
-        await answerSafe("[CONFIRMADO] Bloque completo registrado como tomado.");
+        await answerSafe("Bloque confirmado.");
 
         return {
           ok: true,
           action: "ack_log_completed",
-          message: `[CONFIRMADO] Bloque ${clusterId} completado (${clusterState.totalCount}/${clusterState.totalCount}).`,
+          message: `Bloque ${clusterId} completado (${clusterState.totalCount}/${clusterState.totalCount}).`,
           statusHtml,
+        };
+      }
+
+      if (prefix === "weight_prompt") {
+        const targetChatId = cq.message?.chat?.id ?? fromId;
+        await answerSafe("Escribe tu peso en el chat.");
+        const prompt = await this.sendWeightPrompt(
+          botToken,
+          targetChatId,
+          WEIGHT_PROMPT_TEXT
+        );
+        return {
+          ok: true,
+          action: "weight_prompt",
+          message: "Prompt de peso enviado.",
+          statusHtml: prompt.text,
         };
       }
 
       if (prefix === "restock_sel" && parts[1]) {
         const medId = parts[1];
         if (!UUID_REGEX.test(medId)) {
-          await answerSafe("[ERROR] Identificador de medicamento invalido.");
+          await answerSafe("Identificador de medicamento inválido.");
           return {
             ok: true,
             action: "ignored",
@@ -2839,7 +3115,7 @@ export class TelegramNotificationService {
 
         const med = medRes.rows[0];
         if (!med) {
-          await answerSafe("[ERROR] Medicamento no encontrado.");
+          await answerSafe("Medicamento no encontrado.");
           return {
             ok: true,
             action: "ignored",
@@ -2849,20 +3125,21 @@ export class TelegramNotificationService {
 
         const pkg = Math.max(1, Math.round(Number(med.units_per_package ?? 30) || 30));
         const stockText =
-          med.current_stock === null ? "PENDIENTE DE CAPTURA" : `${med.current_stock} unidades`;
+          med.current_stock === null
+            ? "sin stock registrado"
+            : formatHumanDose(med.current_stock, med.presentation);
         const daysText =
           med.days_of_supply_remaining === null
-            ? "PENDIENTE"
-            : `${med.days_of_supply_remaining} dias`;
+            ? "pendiente"
+            : `${med.days_of_supply_remaining} días`;
 
         const statusHtml = [
-          `<b>[RESTOCK - ${escapeHtml(med.name)}]</b>`,
-          "----------------------------------------",
-          `Presentacion: ${escapeHtml(med.presentation)} (${med.units_per_package ? `${pkg} u/envase` : "envase pendiente, ref 30u"})`,
-          `Inventario actual: ${stockText}`,
-          `Cobertura estimada: ${daysText}`,
-          "----------------------------------------",
-          "Seleccione la cantidad a sumar al inventario:",
+          `<b>Restock: ${escapeHtml(med.name)}</b>`,
+          "",
+          `Stock actual: ${escapeHtml(stockText)}`,
+          `Cobertura estimada: ${escapeHtml(daysText)}`,
+          "",
+          "Elige cuántas unidades quieres agregar:",
         ].join("\n");
 
         const replyMarkup = this.buildRestockInlineKeyboard(med.id, pkg);
@@ -2879,11 +3156,11 @@ export class TelegramNotificationService {
           );
         }
 
-        await answerSafe(`[RESTOCK] Opciones para ${med.name}.`);
+        await answerSafe(`Opciones de restock para ${med.name}.`);
         return {
           ok: true,
           action: "restock_sel",
-          message: `[RESTOCK] Opciones de reabastecimiento mostradas para ${med.name}.`,
+          message: `Opciones de restock mostradas para ${med.name}.`,
           statusHtml,
         };
       }
@@ -2898,7 +3175,7 @@ export class TelegramNotificationService {
           qty <= 0 ||
           qty > 10000
         ) {
-          await answerSafe("[ERROR] Parametros de restock invalidos.");
+          await answerSafe("Cantidad de restock inválida.");
           return {
             ok: true,
             action: "ignored",
@@ -2927,23 +3204,16 @@ export class TelegramNotificationService {
         );
         safeRevalidateHome();
 
-        const hhmm = formatLocalHHMM();
-        const statusHtml = [
-          `<b>[RESTOCK CONFIRMADO +${qty}]</b>`,
-          `Medicamento: ${escapeHtml(updatedMed.name)}`,
-          `Nuevo inventario: ${updatedMed.current_stock} ${escapeHtml(updatedMed.presentation)}`,
-          `Cobertura estimada: ${updatedMed.days_of_supply_remaining ?? "--"} dias`,
-          `<code>[CONFIRMADO VIA TELEGRAM - ${hhmm}]</code>`,
-        ].join("\n");
+        const statusHtml = `Listo. Se agregaron ${qty} unidades a ${escapeHtml(updatedMed.name)}. Stock actual: ${updatedMed.current_stock} unidades.`;
 
         await editCurrentMessageSafe(statusHtml, { inline_keyboard: [] });
         await answerSafe(
-          `[CONFIRMADO] +${qty} unidades agregadas a ${updatedMed.name}.`
+          `Se agregaron ${qty} unidades a ${updatedMed.name}.`
         );
         return {
           ok: true,
           action: "restock_add",
-          message: `[RESTOCK CONFIRMADO] +${qty} ${updatedMed.presentation} sumados a ${updatedMed.name} (Stock actual: ${updatedMed.current_stock}).`,
+          message: `Restock registrado: +${qty} unidades en ${updatedMed.name} (stock actual: ${updatedMed.current_stock}).`,
           statusHtml,
         };
       }
@@ -2957,7 +3227,7 @@ export class TelegramNotificationService {
             : 15;
 
         if (!UUID_REGEX.test(notifId)) {
-          await answerSafe("[ERROR] Identificador invalido.");
+          await answerSafe("Identificador inválido.");
           return {
             ok: true,
             action: "ignored",
@@ -2978,33 +3248,38 @@ export class TelegramNotificationService {
 
         if (snoozeRes.rows.length === 0) {
           await answerSafe(
-            "[ACCESO RESTRINGIDO] No autorizado o notificacion ya atendida."
+            "Esta acción no está disponible o el recordatorio ya fue atendido."
           );
           return {
             ok: true,
             action: "unauthorized_action",
             message:
-              "[ACCESO RESTRINGIDO] snooze denegado o notificacion ya confirmada.",
+              "snooze denegado o notificacion ya confirmada.",
           };
         }
 
-        await answerSafe(`[POSPUESTO] Recordatorio reprogramado +${mins} min.`);
+        const snoozedText = cq.message?.text
+          ? `${escapeHtml(cq.message.text)}\n\nPospuesto ${mins} minutos.`
+          : `Pospuesto ${mins} minutos.`;
+        await editCurrentMessageSafe(snoozedText, { inline_keyboard: [] });
+        await answerSafe(`Recordatorio pospuesto ${mins} minutos.`);
         return {
           ok: true,
           action: "snooze",
-          message: `[POSPUESTO] Notificacion ${notifId} reprogramada +${mins} minutos.`,
+          message: `Notificacion ${notifId} reprogramada +${mins} minutos.`,
+          statusHtml: snoozedText,
         };
       }
 
       if (prefix === "ack_restock" && parts[1]) {
         if (!isAdminSender) {
           await answerSafe(
-            "Esta accion no esta disponible en este chat."
+            "Esta acción no está disponible en este chat."
           );
           return {
             ok: true,
             action: "unauthorized_action",
-            message: "[ACCESO RESTRINGIDO] ack_restock requiere rol ADMIN.",
+            message: "ack_restock requiere rol ADMIN.",
           };
         }
 
@@ -3022,11 +3297,11 @@ export class TelegramNotificationService {
           );
         }
 
-        await answerSafe("[CONFIRMADO] Alerta de restock reconocida.");
+        await answerSafe("Alerta de restock atendida.");
         return {
           ok: true,
           action: "ack_restock",
-          message: `[CONFIRMADO] Alertas de restock para ${medId} marcadas como ACKNOWLEDGED.`,
+          message: `Alertas de restock para ${medId} marcadas como ACKNOWLEDGED.`,
         };
       }
 
@@ -3044,12 +3319,12 @@ export class TelegramNotificationService {
           !isAdminSender
         ) {
           await answerSafe(
-            "Esta accion no esta disponible en este chat."
+            "Esta acción no está disponible en este chat."
           );
           return {
             ok: true,
             action: "unauthorized_action",
-            message: `[ACCESO RESTRINGIDO] ${prefix} requiere rol ADMIN.`,
+            message: `${prefix} requiere rol ADMIN.`,
           };
         }
 
@@ -3113,13 +3388,13 @@ export class TelegramNotificationService {
               );
           if (restrictedRes.rows.length > 0) {
             await answerSafe(
-              "Esta accion no esta disponible en este chat."
+              "Esta acción no está disponible en este chat."
             );
             return {
               ok: true,
               action: "unauthorized_action",
               message:
-                "[ACCESO RESTRINGIDO] ack_notif sobre alertas administrativas requiere rol ADMIN.",
+                "ack_notif sobre alertas administrativas requiere rol ADMIN.",
             };
           }
         }
@@ -3134,15 +3409,15 @@ export class TelegramNotificationService {
           );
         }
 
-        await answerSafe("[CONFIRMADO] Recepcion registrada.");
+        await answerSafe("Confirmado.");
         return {
           ok: true,
           action: "ack_notif",
-          message: `[CONFIRMADO] Notificacion (${data}) marcada como ACKNOWLEDGED.`,
+          message: `Notificacion (${data}) marcada como ACKNOWLEDGED.`,
         };
       }
 
-      await answerSafe("[INFO] Accion procesada.");
+      await answerSafe("Acción procesada.");
       return {
         ok: true,
         action: "ignored",
@@ -3154,15 +3429,16 @@ export class TelegramNotificationService {
     const chatId = update.message?.chat?.id;
     const msgChatType = update.message?.chat?.type;
     const fromId = update.message?.from?.id ?? chatId;
+    const replyToText = update.message?.reply_to_message?.text;
 
     if (chatId !== undefined && msgText) {
       if (msgChatType && msgChatType !== "private") {
         return {
           ok: true,
           action: "unauthorized_chat",
-          message: "[ACCESO RESTRINGIDO] Chats grupales o canales no permitidos.",
+          message: "Chats grupales o canales no permitidos.",
           statusHtml:
-            "<b>[ACCESO RESTRINGIDO]</b> Este bot opera unicamente en chats privados.",
+            "Este bot funciona únicamente en chats privados.",
         };
       }
 
@@ -3173,12 +3449,13 @@ export class TelegramNotificationService {
 
       const normalizedCmd =
         msgText.split(/\s+/)[0]?.split("@")[0]?.toLowerCase() ?? "";
+      const normalizedBtn = normalizeTelegramButtonText(msgText);
 
       if (!senderRec) {
         const statusHtml =
           normalizedCmd === "/start"
-            ? `<b>[ACCESO NO AUTORIZADO]</b>\nEste bot es privado. Tu ID de chat es: <code>${escapeHtml(String(chatId))}</code>.\nEste chat no esta autorizado. Comparte este numero con el soporte del sistema para habilitar acceso.`
-            : "<b>[ACCESO RESTRINGIDO]</b> Tu cuenta no esta autorizada en este sistema.";
+            ? `Este bot es privado y tu chat no está autorizado.\nTu ID de chat es: <code>${escapeHtml(String(chatId))}</code>.\nComparte este número con quien administra el sistema para habilitar el acceso.`
+            : "Tu cuenta no está autorizada en este sistema.";
 
         await sendTelegramMessageSafe(botToken, chatId, statusHtml);
         return {
@@ -3186,39 +3463,113 @@ export class TelegramNotificationService {
           action: "unauthorized_chat",
           message:
             normalizedCmd === "/start"
-              ? `[ACCESO NO AUTORIZADO] ID de chat ${chatId} informado al remitente.`
-              : `[ACCESO RESTRINGIDO] Chat ID ${chatId} rechazado.`,
+              ? `ID de chat ${chatId} informado al remitente no autorizado.`
+              : `Chat ID ${chatId} rechazado.`,
           statusHtml,
         };
       }
 
       const isAdminSender = isAdminTelegramRole(senderRec.role);
+      const actorDisplay = `${senderRec.full_name} (${isAdminSender ? "Admin Telegram" : "Paciente Telegram"})`;
       const defaultKeyboard = isAdminSender
         ? ADMIN_PERSISTENT_KEYBOARD
         : PATIENT_PERSISTENT_KEYBOARD;
 
+      const patientMenuHtml = [
+        "<b>Seguimiento médico</b>",
+        "",
+        "Usa los botones de abajo para consultar tus tomas de hoy, registrar tu peso, revisar tus citas o actualizar tu inventario.",
+      ].join("\n");
+
+      const handleWeightSubmission = async (rawWeightText: string) => {
+        const parsedWeight = parseWeightInput(rawWeightText);
+        if (parsedWeight === null) {
+          const prompt = await this.sendWeightPrompt(
+            botToken,
+            chatId,
+            WEIGHT_INVALID_TEXT
+          );
+          return {
+            ok: true,
+            action: "weight_invalid",
+            message: "Valor de peso invalido.",
+            statusHtml: prompt.text,
+          };
+        }
+
+        const { PatientDossierService } = await import(
+          "./patient-dossier.service"
+        );
+        await PatientDossierService.upsertDailyWeight({
+          weight_kg: parsedWeight,
+          recorded_by: actorDisplay,
+        });
+
+        await query(
+          `UPDATE notification_queue
+           SET status = 'ACKNOWLEDGED',
+               acknowledged_at = NOW(),
+               acknowledged_by_chat_id = $1
+           WHERE source_type = 'WEIGHT_REMINDER'
+             AND status = 'SENT'`,
+          [String(fromId)]
+        );
+
+        const formattedWeight = String(Number(parsedWeight.toFixed(2)));
+        const confirmHtml = `Listo. Se registró tu peso de hoy: ${formattedWeight} kg.`;
+        await sendTelegramMessageSafe(
+          botToken,
+          chatId,
+          confirmHtml,
+          defaultKeyboard
+        );
+        return {
+          ok: true,
+          action: "weight_logged",
+          message: `Peso registrado: ${formattedWeight} kg.`,
+          statusHtml: confirmHtml,
+        };
+      };
+
+      // Flujo stateless: respuesta al ForceReply de peso
+      if (isWeightPromptReply(replyToText) && !msgText.startsWith("/")) {
+        return handleWeightSubmission(msgText);
+      }
+
+      if (normalizedBtn === "registrar peso" || normalizedCmd === "/peso") {
+        const argText =
+          normalizedCmd === "/peso"
+            ? msgText.replace(/^\/peso(?:@[a-zA-Z0-9_]+)?\s*/i, "").trim()
+            : "";
+        if (!argText) {
+          const prompt = await this.sendWeightPrompt(
+            botToken,
+            chatId,
+            WEIGHT_PROMPT_TEXT
+          );
+          return {
+            ok: true,
+            action: "weight_prompt",
+            message: "Prompt de peso enviado.",
+            statusHtml: prompt.text,
+          };
+        }
+        return handleWeightSubmission(argText);
+      }
+
       if (normalizedCmd === "/start" || normalizedCmd === "/menu") {
         const statusHtml = isAdminSender
           ? [
-              "<b>[CONSOLA ADMINISTRATIVA DE SEGUIMIENTO]</b>",
-              "----------------------------------------",
-              "Supervision de adherencia, reportes semanales, alertas de bloques atrasados y revision de cambios.",
-              "- <b>[ Estado General ]</b> (/estado): Resumen clinico consolidado",
-              "- <b>[ Reporte Semanal ]</b> (/reporte): Adherencia y comportamiento 7d",
-              "- <b>[ Proximas Citas ]</b> (/citas): Agenda de consultas y estudios",
-              "- <b>[ Cambios Recientes ]</b> (/cambios): Historial de cambios en medicinas",
-              "- Comandos de apoyo al paciente: /tomas y /restock",
+              "<b>CONSOLA ADMINISTRATIVA DE SEGUIMIENTO</b>",
+              "",
+              "Supervisión de adherencia, reportes semanales, alertas de bloques atrasados y revisión de cambios.",
+              "- <b>Estado general</b> (/estado): Resumen clínico consolidado",
+              "- <b>Reporte semanal</b> (/reporte): Adherencia y comportamiento 7d",
+              "- <b>Próximas citas</b> (/citas): Agenda de consultas y estudios",
+              "- <b>Cambios recientes</b> (/cambios): Historial de cambios en medicinas",
+              "- Comandos de apoyo al paciente: /tomas, /restock y /peso",
             ].join("\n")
-          : [
-              "<b>[TERMINAL CLINICA DEL PACIENTE]</b>",
-              "----------------------------------------",
-              "Control operativo de medicacion, inventario y citas medicas.",
-              "Utilice el teclado inferior para operar sin escribir:",
-              "- <b>[ Tomas de Hoy ]</b> (/tomas): Confirmar bloques o tomas individuales",
-              "- <b>[ Registrar Restock ]</b> (/restock): Sumar envases o unidades al inventario",
-              "- <b>[ Proximas Citas ]</b> (/citas): Consultar agenda de eventos clinicos",
-              "- <b>[ Estado de Inventario ]</b> (/estado): Reporte clinico consolidado",
-            ].join("\n");
+          : patientMenuHtml;
 
         await sendTelegramMessageSafe(
           botToken,
@@ -3231,30 +3582,26 @@ export class TelegramNotificationService {
           ok: true,
           action: "menu",
           message: isAdminSender
-            ? "[MENU ADMIN] Teclado administrativo enviado."
-            : "[MENU] Teclado persistente de paciente enviado.",
+            ? "Teclado administrativo enviado."
+            : "Teclado de paciente enviado.",
           statusHtml,
         };
       }
 
       // Comandos exclusivos de Administrador (para Paciente, responde menu normal sin revelar funciones)
-      if (msgText === "[ Reporte Semanal ]" || normalizedCmd === "/reporte") {
+      if (normalizedBtn === "reporte semanal" || normalizedCmd === "/reporte") {
         if (!isAdminSender) {
-          const patientHtml = [
-            "<b>[TERMINAL CLINICA DEL PACIENTE]</b>",
-            "Utiliza los botones de Tomas de Hoy, Registrar Restock, Proximas Citas o Estado de Inventario.",
-          ].join("\n");
           await sendTelegramMessageSafe(
             botToken,
             chatId,
-            patientHtml,
+            patientMenuHtml,
             PATIENT_PERSISTENT_KEYBOARD
           );
           return {
             ok: true,
             action: "menu",
-            message: "[MENU] Opciones de paciente mostradas.",
-            statusHtml: patientHtml,
+            message: "Opciones de paciente mostradas.",
+            statusHtml: patientMenuHtml,
           };
         }
 
@@ -3268,28 +3615,24 @@ export class TelegramNotificationService {
         return {
           ok: true,
           action: "weekly_report",
-          message: "[REPORTE SEMANAL] Resumen de comportamiento 7d generado.",
+          message: "Reporte semanal de comportamiento 7d generado.",
           statusHtml,
         };
       }
 
-      if (msgText === "[ Cambios Recientes ]" || normalizedCmd === "/cambios") {
+      if (normalizedBtn === "cambios recientes" || normalizedCmd === "/cambios") {
         if (!isAdminSender) {
-          const patientHtml = [
-            "<b>[TERMINAL CLINICA DEL PACIENTE]</b>",
-            "Utiliza los botones de Tomas de Hoy, Registrar Restock, Proximas Citas o Estado de Inventario.",
-          ].join("\n");
           await sendTelegramMessageSafe(
             botToken,
             chatId,
-            patientHtml,
+            patientMenuHtml,
             PATIENT_PERSISTENT_KEYBOARD
           );
           return {
             ok: true,
             action: "menu",
-            message: "[MENU] Opciones de paciente mostradas.",
-            statusHtml: patientHtml,
+            message: "Opciones de paciente mostradas.",
+            statusHtml: patientMenuHtml,
           };
         }
 
@@ -3303,12 +3646,12 @@ export class TelegramNotificationService {
         return {
           ok: true,
           action: "recent_changes",
-          message: "[CAMBIOS RECIENTES] Historial de versiones en medicamentos enviado.",
+          message: "Historial de versiones en medicamentos enviado.",
           statusHtml,
         };
       }
 
-      if (msgText === "[ Tomas de Hoy ]" || normalizedCmd === "/tomas") {
+      if (normalizedBtn === "tomas de hoy" || normalizedCmd === "/tomas") {
         const todayStr = getClinicalDateParts("America/Mexico_City").dateStr;
         const { DoseClusteringService } = await import(
           "./dose-clustering.service"
@@ -3368,8 +3711,11 @@ export class TelegramNotificationService {
           };
           entry.items.push({
             name: row.med_name,
-            dose: `${row.quantity_deducted} ${row.presentation}`,
-            ruleLabel: INTAKE_RULE_LABEL[row.intake_rule],
+            quantity: row.quantity_deducted,
+            presentation: row.presentation,
+            intake_rule: row.intake_rule,
+            dose: formatHumanDose(row.quantity_deducted, row.presentation),
+            ruleLabel: row.intake_rule,
             status: row.status,
           });
           if (row.status === "PENDING") {
@@ -3415,8 +3761,7 @@ export class TelegramNotificationService {
         );
 
         if (pendingClusters.length === 0 && unclusteredRes.rows.length === 0) {
-          const statusHtml =
-            "<code>[OK] Todas las tomas de hoy han sido confirmadas.</code>";
+          const statusHtml = "Todas tus tomas de hoy ya están confirmadas.";
           await sendTelegramMessageSafe(
             botToken,
             chatId,
@@ -3426,7 +3771,7 @@ export class TelegramNotificationService {
           return {
             ok: true,
             action: "tomas_hoy",
-            message: "[OK] Todas las tomas de hoy han sido confirmadas.",
+            message: statusHtml,
             statusHtml,
           };
         }
@@ -3436,20 +3781,24 @@ export class TelegramNotificationService {
 
         if (unclusteredRes.rows.length > 0) {
           const dedicatedHtml = this.formatClusterStateHtml(
-            "Tomas en Horario Dedicado",
+            unclusteredRes.rows.length === 1
+              ? "Medicamento individual"
+              : "Medicamentos",
             unclusteredRes.rows[0].scheduled_time.slice(0, 5),
             unclusteredRes.rows.map((r) => ({
-              name: `${r.med_name} (${r.scheduled_time.slice(0, 5)})`,
-              dose: `${r.quantity_deducted} ${r.presentation}`,
-              ruleLabel: INTAKE_RULE_LABEL[r.intake_rule],
+              name:
+                unclusteredRes.rows.length === 1
+                  ? r.med_name
+                  : `${r.med_name} (${r.scheduled_time.slice(0, 5)})`,
+              dose: formatHumanDose(r.quantity_deducted, r.presentation),
+              ruleLabel: r.intake_rule,
               status: "PENDING",
-            })),
-            "PENDIENTE DE CONFIRMACION"
+            }))
           );
           const dedicatedMarkup: InlineKeyboardMarkup = {
             inline_keyboard: unclusteredRes.rows.map((r) => [
               {
-                text: `[ Tomar: ${r.med_name.slice(0, 26)} (${r.scheduled_time.slice(0, 5)}) ]`,
+                text: `Confirmar: ${r.med_name.slice(0, 26)}`,
                 callback_data: truncateCallbackData(`ack_log:${r.intake_log_id}`),
               },
             ]),
@@ -3469,8 +3818,8 @@ export class TelegramNotificationService {
           const timeHHMM = cluster.anchorTime.slice(0, 5);
           const footerStatus =
             cluster.takenCount > 0
-              ? `CONFIRMADO PARCIAL (${cluster.takenCount}/${cluster.items.length})`
-              : "PENDIENTE DE CONFIRMACION";
+              ? `Confirmado parcialmente (${cluster.takenCount}/${cluster.items.length}).`
+              : "";
 
           const blockHtml = this.formatClusterStateHtml(
             cluster.label,
@@ -3510,7 +3859,7 @@ export class TelegramNotificationService {
               [
                 cluster.clusterId,
                 triggerLocalStr,
-                `[BLOQUE DE MEDICACION - ${timeHHMM}] ${cluster.label}`,
+                `Medicamentos de las ${timeHHMM}`,
                 blockHtml,
                 callbackPayload,
                 idempotencyKey,
@@ -3558,12 +3907,12 @@ export class TelegramNotificationService {
         return {
           ok: true,
           action: "tomas_hoy",
-          message: `[TOMAS DE HOY] ${pendingClusters.length} bloque(s) pendientes enviados.`,
+          message: `${pendingClusters.length} bloque(s) pendientes enviados.`,
           statusHtml,
         };
       }
 
-      if (msgText === "[ Registrar Restock ]" || normalizedCmd === "/restock") {
+      if (normalizedBtn === "registrar restock" || normalizedCmd === "/restock") {
         const medsRes = await query<{
           id: string;
           name: string;
@@ -3583,8 +3932,7 @@ export class TelegramNotificationService {
         );
 
         if (medsRes.rows.length === 0) {
-          const statusHtml =
-            "<code>[SIN MEDICAMENTOS] No hay medicamentos activos registrados.</code>";
+          const statusHtml = "No hay medicamentos activos registrados.";
           await sendTelegramMessageSafe(
             botToken,
             chatId,
@@ -3594,28 +3942,15 @@ export class TelegramNotificationService {
           return {
             ok: true,
             action: "restock_menu",
-            message: "[RESTOCK] Sin medicamentos activos.",
+            message: statusHtml,
             statusHtml,
           };
         }
 
         const lines = [
-          "<b>[REGISTRAR RESTOCK DE INVENTARIO]</b>",
-          "----------------------------------------",
-          "Seleccione el medicamento que desea reabastecer:",
-          ...medsRes.rows.map((m, idx) => {
-            const tag =
-              m.days_of_supply_remaining === null
-                ? "[PENDIENTE]"
-                : Number(m.days_of_supply_remaining) <= 7
-                ? "[CRITICO]"
-                : "[ESTABLE]";
-            const stockDesc =
-              m.current_stock === null
-                ? "Stock: PENDIENTE"
-                : `Stock: ${m.current_stock} ${escapeHtml(m.presentation)} (${m.days_of_supply_remaining} d)`;
-            return `<code>${tag}</code> <b>${idx + 1}. ${escapeHtml(m.name)}</b> | ${stockDesc}`;
-          }),
+          "<b>Registrar restock</b>",
+          "",
+          "Elige el medicamento al que deseas agregar unidades:",
         ];
         const statusHtml = lines.join("\n");
 
@@ -3624,8 +3959,8 @@ export class TelegramNotificationService {
             {
               text:
                 m.current_stock === null
-                  ? `[ ${m.name.slice(0, 24)} | PENDIENTE ]`
-                  : `[ ${m.name.slice(0, 24)} | ${m.current_stock}u (${m.days_of_supply_remaining}d) ]`,
+                  ? `${m.name.slice(0, 26)} (sin stock)`
+                  : `${m.name.slice(0, 26)} (${m.current_stock} u.)`,
               callback_data: truncateCallbackData(`restock_sel:${m.id}`),
             },
           ]),
@@ -3641,12 +3976,12 @@ export class TelegramNotificationService {
         return {
           ok: true,
           action: "restock_menu",
-          message: `[RESTOCK] Menu interactivo enviado (${medsRes.rows.length} medicamentos).`,
+          message: `Menú de restock enviado (${medsRes.rows.length} medicamentos).`,
           statusHtml,
         };
       }
 
-      if (msgText === "[ Proximas Citas ]" || normalizedCmd === "/citas") {
+      if (normalizedBtn === "proximas citas" || normalizedCmd === "/citas") {
         const eventsRes = await query<{
           id: string;
           title: string;
@@ -3668,30 +4003,25 @@ export class TelegramNotificationService {
            LIMIT 10`
         );
 
-        const lines: string[] = [
-          "<b>[PROXIMAS CITAS Y EVENTOS CLINICOS]</b>",
-          "----------------------------------------",
-        ];
+        const lines: string[] = ["<b>Próximas citas</b>"];
 
         if (eventsRes.rows.length === 0) {
-          lines.push(
-            "<code>[SIN EVENTOS] No hay citas o eventos clinicos pendientes.</code>"
-          );
+          lines.push("", "No tienes citas ni estudios próximos registrados.");
         } else {
+          lines.push("");
           for (const evt of eventsRes.rows) {
             const dt = evt.event_datetime_local;
-            const tag = EVENT_CATEGORY_TAG[evt.category] ?? "[EVENTO]";
-            const flag = evt.date_is_estimated ? "(Estimada)" : "(Oficial)";
+            const flag = evt.date_is_estimated ? " (estimada)" : "";
             lines.push(
-              `<code>${escapeHtml(tag)}</code> <b>${escapeHtml(evt.title)}</b> | ${escapeHtml(dt)} ${flag}`
+              `- <b>${escapeHtml(evt.title)}</b>: ${escapeHtml(dt)}${flag}`
             );
             if (evt.specialist_or_center) {
               lines.push(
-                `  Especialista/Centro: ${escapeHtml(evt.specialist_or_center)}`
+                `  Lugar o especialista: ${escapeHtml(evt.specialist_or_center)}`
               );
             }
             if (evt.location_address) {
-              lines.push(`  Ubicacion: ${escapeHtml(evt.location_address)}`);
+              lines.push(`  Dirección: ${escapeHtml(evt.location_address)}`);
             }
             if (evt.preparation_instructions) {
               lines.push(
@@ -3712,18 +4042,18 @@ export class TelegramNotificationService {
         return {
           ok: true,
           action: "citas",
-          message: `[CITAS] Listado de ${eventsRes.rows.length} evento(s) enviado.`,
+          message: `Listado de ${eventsRes.rows.length} evento(s) enviado.`,
           statusHtml,
         };
       }
 
       if (
-        msgText === "[ Estado de Inventario ]" ||
-        msgText === "[ Estado General ]" ||
+        normalizedBtn === "estado de inventario" ||
+        normalizedBtn === "estado general" ||
         normalizedCmd === "/estado" ||
         msgText.startsWith("/estado")
       ) {
-        const statusHtml = await this.generateEstadoHtml();
+        const statusHtml = await this.generateEstadoHtml(!isAdminSender);
         await sendTelegramMessageSafe(
           botToken,
           chatId,
@@ -3733,7 +4063,7 @@ export class TelegramNotificationService {
         return {
           ok: true,
           action: "estado",
-          message: "[ESTADO] Reporte clinico generado.",
+          message: "Resumen de estado enviado.",
           statusHtml,
         };
       }

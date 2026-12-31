@@ -29,7 +29,7 @@ vercel.json                                      Region iad1, headers HTTP de se
 scripts/
   init-neon.ts                                   Inicializacion/migracion idempotente de esquema, triggers y semilla sobre DB configurada
   reset-and-seed.ts                              Reinicio destructivo (TRUNCATE CASCADE) preservando destinatarios reales de Telegram
-  verify-system.ts                               Suite integral T1-T21 ejecutada sobre PGlite aislado (FORCE_PGLITE=1)
+  verify-system.ts                               Suite integral T1-T22 ejecutada sobre PGlite aislado (FORCE_PGLITE=1)
 src/app/
   page.tsx                                       Entrada principal (SSR, obliga sesion antes de renderizar datos clinicos)
   api/                                           15 Route Handlers (detalle en seccion 1.3)
@@ -212,13 +212,13 @@ Todas las rutas exportan `dynamic = "force-dynamic"`, `preferredRegion = "iad1"`
 
 | Perfil | Teclado Persistente Exacto | Comandos |
 | :--- | :--- | :--- |
-| **`PATIENT`** | `[ Tomas de Hoy ]` / `[ Registrar Restock ]` / `[ Proximas Citas ]` / `[ Estado de Inventario ]` | `/start`, `/menu`, `/tomas`, `/restock`, `/citas`, `/estado` |
-| **`ADMIN`** (y roles cuidadores) | `[ Estado General ]` / `[ Reporte Semanal ]` / `[ Proximas Citas ]` / `[ Cambios Recientes ]` | Todos los anteriores + `/reporte` y `/cambios` |
+| **`PATIENT`** | `Tomas de hoy` / `Registrar peso` / `Registrar restock` / `Próximas citas` / `Estado de inventario` | `/start`, `/menu`, `/tomas`, `/peso`, `/peso <kg>`, `/restock`, `/citas`, `/estado` |
+| **`ADMIN`** (y roles cuidadores) | `Estado general` / `Reporte semanal` / `Próximas citas` / `Cambios recientes` | Todos los anteriores + `/reporte` y `/cambios` |
 
-Si un `PATIENT` envia `/reporte` o `/cambios`, el bot responde con su menu normal sin revelar funciones administrativas.
+Los botones antiguos con corchetes (por ejemplo `[ Tomas de Hoy ]` o `[ Proximas Citas ]`) siguen siendo compatibles mediante normalización del texto entrante. Si un `PATIENT` envia `/reporte` o `/cambios`, el bot responde con su menu normal sin revelar funciones administrativas.
 
 **Prefijos `callback_data` soportados (truncados de forma segura a 64 bytes UTF-8):**
-- Operativos (ambos roles autorizados): `ack_cluster:<clusterId>:<dateStr>`, `ack_log:<intakeLogId>`, `restock_sel:<medId>`, `restock_add:<medId>:<qty>`, `snooze:<notifId>:15`, `ack_notif:<id>`, `ack_restock:<medId>`.
+- Operativos (ambos roles autorizados): `ack_cluster:<clusterId>:<dateStr>`, `ack_log:<intakeLogId>`, `weight_prompt:<notifId>`, `restock_sel:<medId>`, `restock_add:<medId>:<qty>`, `snooze:<notifId>:15`, `ack_notif:<id>`, `ack_restock:<medId>`.
 - Exclusivos `ADMIN`: `ack_missed:<id>`, `ack_report:<isoWeekKey>`, `ack_change:<versionId>`.
 
 ### 4.2 Seguridad del Webhook y Renderizado Seguro
@@ -275,7 +275,7 @@ npm install
 # Verificar tipos TypeScript
 npx tsc --noEmit
 
-# Suite integral T1 - T21 sobre PGlite aislado (FORCE_PGLITE=1)
+# Suite integral T1 - T22 sobre PGlite aislado (FORCE_PGLITE=1)
 npm run verify
 
 # Migracion/inicializacion idempotente SEGURA sobre Neon (aplica schema.sql, triggers.sql y seed si esta vacia)
@@ -290,7 +290,7 @@ npm run build
 npm run dev
 ```
 
-La suite `npm run verify` cubre **`T1` a `T21`**, incluyendo periodicidad, HMAC/RBAC sigiloso, versionado/restauracion, triggers SQL, CRUD en los 6 modulos, generacion autonoma en cron con `cluster_id IS NULL` (`T12`), despacho `LIMIT 10` con `locked_until` (`T14`), seguridad/autor en servidor (`T18`), proteccion de `snooze`, fast-path ocioso, `dispatchDueQueueOnly` y paridad TS de snapshot (`T19`), `preprocessNumericInput` / RBAC simplificado de tomas (`T20`), e historico diario de peso + `WEIGHT_REMINDER` exclusivo para `PATIENT` (`T21`).
+La suite `npm run verify` cubre **`T1` a `T22`**, incluyendo periodicidad, HMAC/RBAC sigiloso, versionado/restauracion, triggers SQL, CRUD en los 6 modulos, generacion autonoma en cron con `cluster_id IS NULL` (`T12`), despacho `LIMIT 10` con `locked_until` (`T14`), seguridad/autor en servidor (`T18`), proteccion de `snooze`, fast-path ocioso, `dispatchDueQueueOnly` y paridad TS de snapshot (`T19`), `preprocessNumericInput` / RBAC simplificado de tomas (`T20`), historico diario de peso + `WEIGHT_REMINDER` exclusivo para `PATIENT` (`T21`), y reforma UX limpia de Telegram (cero corchetes en botones, bloque con 2 botones, `ForceReply` de peso y compatibilidad legacy en `T22`).
 
 ### 6.3 Configuracion de Neon y Jobs Externos (`cron-job.org`)
 

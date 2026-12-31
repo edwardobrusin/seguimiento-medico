@@ -1,6 +1,5 @@
 import { DomainError } from "@/lib/api-error";
 import { query, withTransaction, type DbExecutor } from "@/lib/db/client";
-import { INTAKE_RULE_LABEL } from "@/lib/clinical-labels";
 import {
   calculateEffectiveDailyRate,
   isDateActiveForMedication,
@@ -862,7 +861,12 @@ export class DoseClusteringService {
       {
         label: string;
         anchor_time: string;
-        items: Array<{ name: string; dose: string; ruleLabel: string }>;
+        items: Array<{
+          name: string;
+          quantity: number;
+          presentation: string;
+          intake_rule: IntakeConstraint;
+        }>;
       }
     >();
     const unclusteredRows: Array<{
@@ -883,8 +887,9 @@ export class DoseClusteringService {
         };
         existing.items.push({
           name: r.med_name,
-          dose: `${r.quantity_deducted} ${r.presentation}`,
-          ruleLabel: INTAKE_RULE_LABEL[r.intake_rule],
+          quantity: r.quantity_deducted,
+          presentation: r.presentation,
+          intake_rule: r.intake_rule,
         });
         grouped.set(r.cluster_id, existing);
       } else {
@@ -899,6 +904,10 @@ export class DoseClusteringService {
       }
     }
 
+    const { formatHumanDose, formatIntakeRuleSuffix } = await import(
+      "./telegram-notification.service"
+    );
+
     const notifSourceIds: string[] = [];
     const notifTriggerLocals: string[] = [];
     const notifTitles: string[] = [];
@@ -908,21 +917,20 @@ export class DoseClusteringService {
 
     for (const [clusterId, data] of grouped.entries()) {
       const hhmm = data.anchor_time.slice(0, 5);
-      const itemLines = data.items.map(
-        (it, i) =>
-          `<b>${i + 1}. ${escapeHtml(it.name)}</b> | Dosis: ${escapeHtml(it.dose)} | Regla: ${escapeHtml(it.ruleLabel)}`
-      );
+      const itemLines = data.items.map((it) => {
+        const doseText = formatHumanDose(it.quantity, it.presentation);
+        const ruleSuffix = formatIntakeRuleSuffix(it.intake_rule);
+        return `- ${escapeHtml(it.name)}: ${escapeHtml(doseText)}${escapeHtml(ruleSuffix)}`;
+      });
       const message = [
-        `<b>[BLOQUE DE MEDICACION - ${escapeHtml(hhmm)}]</b>`,
-        "----------------------------------------",
+        `<b>Medicamentos de las ${escapeHtml(hhmm)}</b>`,
+        "",
         ...itemLines,
-        "----------------------------------------",
-        "Estado: PENDIENTE DE CONFIRMACION",
       ].join("\n");
 
       notifSourceIds.push(clusterId);
       notifTriggerLocals.push(`${dateStr} ${data.anchor_time}`);
-      notifTitles.push(`[BLOQUE DE MEDICACION - ${hhmm}] ${data.label}`);
+      notifTitles.push(`Medicamentos de las ${hhmm}`);
       notifMessages.push(message);
       notifCallbacks.push(`ack_cluster:${clusterId}:${dateStr}`);
       notifIdempotencyKeys.push(`CLUSTER_${clusterId}_${dateStr}`);
@@ -931,19 +939,17 @@ export class DoseClusteringService {
     for (const row of unclusteredRows) {
       const time8 = row.effective_time.slice(0, 8);
       const hhmm = time8.slice(0, 5);
-      const dose = `${row.quantity_deducted} ${row.presentation}`;
-      const ruleLabel = INTAKE_RULE_LABEL[row.intake_rule];
+      const doseText = formatHumanDose(row.quantity_deducted, row.presentation);
+      const ruleSuffix = formatIntakeRuleSuffix(row.intake_rule);
       const message = [
-        `<b>[TOMA INDIVIDUAL - ${escapeHtml(hhmm)}]</b>`,
-        "----------------------------------------",
-        `<b>1. ${escapeHtml(row.med_name)}</b> | Dosis: ${escapeHtml(dose)} | Regla: ${escapeHtml(ruleLabel)}`,
-        "----------------------------------------",
-        "Estado: PENDIENTE DE CONFIRMACION",
+        `<b>Medicamento de las ${escapeHtml(hhmm)}</b>`,
+        "",
+        `- ${escapeHtml(row.med_name)}: ${escapeHtml(doseText)}${escapeHtml(ruleSuffix)}`,
       ].join("\n");
 
       notifSourceIds.push(row.intake_log_id);
       notifTriggerLocals.push(`${dateStr} ${time8}`);
-      notifTitles.push(`[TOMA INDIVIDUAL - ${hhmm}] ${row.med_name}`);
+      notifTitles.push(`Medicamento de las ${hhmm}`);
       notifMessages.push(message);
       notifCallbacks.push(`ack_log:${row.intake_log_id}`);
       notifIdempotencyKeys.push(`LOG_${row.intake_log_id}_${dateStr}`);
