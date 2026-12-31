@@ -87,3 +87,49 @@ export function optionalNonEmptyString(schema: z.ZodString) {
     return val;
   }, schema.optional());
 }
+
+const telegramChatSchema = z.object({
+  id: z.union([z.number(), z.string()]),
+  type: z.string().optional(),
+});
+
+const telegramUserSchema = z.object({
+  id: z.union([z.number(), z.string()]),
+  first_name: z.string().optional(),
+  username: z.string().optional(),
+});
+
+export const telegramWebhookSchema = z
+  .object({
+    update_id: z.number().optional(),
+    message: z
+      .object({
+        message_id: z.number().optional(),
+        from: telegramUserSchema.optional(),
+        chat: telegramChatSchema,
+        text: z.string().optional(),
+        reply_to_message: z
+          .object({
+            message_id: z.number().optional(),
+            text: z.string().optional(),
+          })
+          .passthrough()
+          .optional(),
+      })
+      .optional(),
+    callback_query: z
+      .object({
+        id: z.string().min(1),
+        from: telegramUserSchema,
+        message: z
+          .object({
+            message_id: z.number(),
+            chat: telegramChatSchema,
+            text: z.string().optional(),
+          })
+          .optional(),
+        data: z.string().optional(),
+      })
+      .optional(),
+  })
+  .passthrough();

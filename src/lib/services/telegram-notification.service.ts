@@ -44,7 +44,7 @@ export const WEIGHT_PROMPT_TEXT =
   "Escribe tu peso de hoy en kilogramos (por ejemplo: 74.5).";
 
 export const WEIGHT_INVALID_TEXT =
-  "No pude leer ese número. Escribe solo tu peso en kilogramos, por ejemplo: 74.5.";
+  "No pude leer ese número. Toca Registrar peso o escribe /peso seguido de tu peso (por ejemplo: /peso 74.5).";
 
 export const WEIGHT_FORCE_REPLY_MARKUP: ForceReplyMarkup = {
   force_reply: true,
@@ -3484,16 +3484,17 @@ export class TelegramNotificationService {
       const handleWeightSubmission = async (rawWeightText: string) => {
         const parsedWeight = parseWeightInput(rawWeightText);
         if (parsedWeight === null) {
-          const prompt = await this.sendWeightPrompt(
+          await sendTelegramMessageSafe(
             botToken,
             chatId,
-            WEIGHT_INVALID_TEXT
+            WEIGHT_INVALID_TEXT,
+            defaultKeyboard
           );
           return {
             ok: true,
             action: "weight_invalid",
             message: "Valor de peso invalido.",
-            statusHtml: prompt.text,
+            statusHtml: WEIGHT_INVALID_TEXT,
           };
         }
 
@@ -3533,6 +3534,26 @@ export class TelegramNotificationService {
 
       // Flujo stateless: respuesta al ForceReply de peso
       if (isWeightPromptReply(replyToText) && !msgText.startsWith("/")) {
+        const normalizedCancel = stripAccents(msgText).toLowerCase().trim();
+        if (
+          normalizedCancel === "cancelar" ||
+          normalizedCancel === "salir" ||
+          normalizedCancel === "no"
+        ) {
+          const cancelHtml = "Registro cancelado.";
+          await sendTelegramMessageSafe(
+            botToken,
+            chatId,
+            cancelHtml,
+            defaultKeyboard
+          );
+          return {
+            ok: true,
+            action: "weight_cancelled",
+            message: "Registro de peso cancelado.",
+            statusHtml: cancelHtml,
+          };
+        }
         return handleWeightSubmission(msgText);
       }
 
@@ -4067,6 +4088,21 @@ export class TelegramNotificationService {
           statusHtml,
         };
       }
+
+      const unknownHtml =
+        "No reconocí ese mensaje. Usa los botones de abajo para continuar.";
+      await sendTelegramMessageSafe(
+        botToken,
+        chatId,
+        unknownHtml,
+        defaultKeyboard
+      );
+      return {
+        ok: true,
+        action: "unknown_text",
+        message: "Texto no reconocido; teclado restaurado.",
+        statusHtml: unknownHtml,
+      };
     }
 
     return {

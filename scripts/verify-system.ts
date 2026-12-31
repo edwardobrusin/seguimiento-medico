@@ -19,6 +19,7 @@ import {
   optionalNullableNumber,
   optionalNullableString,
   preprocessNumericInput,
+  telegramWebhookSchema,
 } from "../src/lib/validation";
 import { assertIntakeActionPermission } from "../src/lib/auth/intake-permissions";
 import { POST as medicationsPost } from "../src/app/api/medications/route";
@@ -2958,7 +2959,8 @@ async function runVerification() {
       "T22.4: weight_prompt debe enviar ForceReply con el texto esperado"
     );
 
-    // Responder con "74,8 kg" via reply_to_message -> guarda en DB y marca alerta ACKNOWLEDGED
+    // Responder con "x" via reply_to_message -> weight_invalid y restaura teclado persistente
+    sentPayloads.length = 0;
     const invalidReply = await TelegramNotificationService.handleWebhookUpdate(
       {
         update_id: 92202,
@@ -2966,7 +2968,7 @@ async function runVerification() {
           message_id: 502,
           from: { id: 100100001 },
           chat: { id: 100100001, type: "private" },
-          text: "no es un numero",
+          text: "x",
           reply_to_message: {
             message_id: 501,
             text: WEIGHT_PROMPT_TEXT,
@@ -2975,31 +2977,102 @@ async function runVerification() {
       },
       "test-secret-t22"
     );
+    const invalidSend = sentPayloads.find((p) => p.method === "sendMessage");
+    const invalidMarkup = invalidSend?.body.reply_markup as
+      | { keyboard?: unknown[]; force_reply?: boolean }
+      | undefined;
     assert(
-      invalidReply.action === "weight_invalid",
-      "T22.4: Respuesta invalida al prompt de peso debe retornar action=weight_invalid"
+      invalidReply.action === "weight_invalid" &&
+        Array.isArray(invalidMarkup?.keyboard) &&
+        invalidMarkup?.force_reply !== true,
+      "T22.4: Respuesta invalida ('x') al prompt de peso debe retornar action=weight_invalid y restaurar teclado persistente sin ForceReply"
     );
 
-    const validReply = await TelegramNotificationService.handleWebhookUpdate(
+    // Responder con "cancelar" al prompt de peso -> weight_cancelled y restaura teclado persistente
+    sentPayloads.length = 0;
+    const cancelReply = await TelegramNotificationService.handleWebhookUpdate(
       {
-        update_id: 92203,
+        update_id: 92206,
         message: {
-          message_id: 503,
+          message_id: 506,
           from: { id: 100100001 },
           chat: { id: 100100001, type: "private" },
-          text: "74,8 kg",
+          text: "cancelar",
           reply_to_message: {
             message_id: 501,
             text: WEIGHT_PROMPT_TEXT,
           },
         },
       },
+      "test-secret-t22"
+    );
+    const cancelSend = sentPayloads.find((p) => p.method === "sendMessage");
+    const cancelMarkup = cancelSend?.body.reply_markup as
+      | { keyboard?: unknown[]; force_reply?: boolean }
+      | undefined;
+    assert(
+      cancelReply.action === "weight_cancelled" &&
+        Array.isArray(cancelMarkup?.keyboard) &&
+        cancelMarkup?.force_reply !== true,
+      "T22.4: Respuesta 'cancelar' al prompt de peso debe retornar action=weight_cancelled y restaurar teclado persistente"
+    );
+
+    // Parsear payload realista a traves de telegramWebhookSchema y verificar que NO elimina reply_to_message
+    const rawValidWebhook = {
+      update_id: 92203,
+      message: {
+        message_id: 503,
+        from: { id: 100100001, first_name: "Paciente" },
+        chat: { id: 100100001, type: "private" },
+        date: 1767168000,
+        text: "74,8 kg",
+        reply_to_message: {
+          message_id: 501,
+          from: { id: 999999999, is_bot: true },
+          text: WEIGHT_PROMPT_TEXT,
+        },
+      },
+    };
+    const parsedValidWebhook = telegramWebhookSchema.parse(rawValidWebhook);
+    assert(
+      parsedValidWebhook.message?.reply_to_message?.message_id === 501 &&
+        parsedValidWebhook.message?.reply_to_message?.text === WEIGHT_PROMPT_TEXT,
+      "T22.4: telegramWebhookSchema no debe eliminar reply_to_message"
+    );
+
+    const validReply = await TelegramNotificationService.handleWebhookUpdate(
+      parsedValidWebhook,
       "test-secret-t22"
     );
     assert(
       validReply.action === "weight_logged" &&
         (validReply.statusHtml ?? "").includes("74.8 kg"),
-      "T22.4: Respuesta '74,8 kg' via ForceReply debe registrar 74.8 kg"
+      "T22.4: Respuesta '74,8 kg' via ForceReply (parseada con telegramWebhookSchema) debe registrar 74.8 kg"
+    );
+
+    // Mensaje libre no reconocido de usuario autorizado -> unknown_text y restaura teclado persistente
+    sentPayloads.length = 0;
+    const unknownTextRes = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92207,
+        message: {
+          message_id: 507,
+          from: { id: 100100001 },
+          chat: { id: 100100001, type: "private" },
+          text: "x",
+        },
+      },
+      "test-secret-t22"
+    );
+    const unknownSend = sentPayloads.find((p) => p.method === "sendMessage");
+    const unknownMarkup = unknownSend?.body.reply_markup as
+      | { keyboard?: unknown[]; force_reply?: boolean }
+      | undefined;
+    assert(
+      unknownTextRes.action === "unknown_text" &&
+        Array.isArray(unknownMarkup?.keyboard) &&
+        unknownMarkup?.force_reply !== true,
+      "T22.4: Mensaje suelto 'x' de usuario autorizado debe retornar action=unknown_text y restaurar teclado persistente"
     );
 
     const wrAfterReply = await query<{ status: string }>(
