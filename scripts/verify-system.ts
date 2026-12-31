@@ -1952,7 +1952,7 @@ async function runVerification() {
     {
       title: "Cita Horario CDMX T18",
       category: "APPOINTMENT",
-      event_datetime: "2026-12-20T16:00:00.000Z", // 10:00 CDMX
+      event_datetime: "2027-01-20T16:00:00.000Z", // 10:00 CDMX
       is_recurring: false,
     },
     "T18 Verifier"
@@ -1972,10 +1972,10 @@ async function runVerification() {
   );
   const estadoHtml = await TelegramNotificationService.generateEstadoHtml();
   assert(
-    (citasRes.statusHtml ?? "").includes("2026-12-20 10:00") &&
-      !(citasRes.statusHtml ?? "").includes("2026-12-20 16:00") &&
-      estadoHtml.includes("2026-12-20 10:00"),
-    "T18-TZ: /citas y /estado deben mostrar 2026-12-20 10:00 (CDMX) y no 16:00 (UTC)"
+    (citasRes.statusHtml ?? "").includes("2027-01-20 10:00") &&
+      !(citasRes.statusHtml ?? "").includes("2027-01-20 16:00") &&
+      estadoHtml.includes("2027-01-20 10:00"),
+    "T18-TZ: /citas y /estado deben mostrar 2027-01-20 10:00 (CDMX) y no 16:00 (UTC)"
   );
   await ClinicalEventsService.deleteClinicalEvent(tzEvt.id);
   console.log(
@@ -3199,9 +3199,135 @@ async function runVerification() {
     "  OK: Botones sin corchetes, bloques 2 botones, WEIGHT_REMINDER sin duplicado, ForceReply peso, snooze y compatibilidad legacy verificados."
   );
 
+  // T23: Inventario dedicado PATIENT y separacion de citas proximas vs pasadas pendientes en /citas
+  console.log(
+    "\n[T23] Verificando inventario dedicado PATIENT y separacion de citas en /citas..."
+  );
+  const t23FutureEvt = await ClinicalEventsService.createClinicalEvent(
+    {
+      title: "Cita Futura T23",
+      category: "APPOINTMENT",
+      event_datetime: "2027-01-22T16:00:00.000Z", // 10:00 CDMX
+      specialist_or_center: "Dr. Prueba T23",
+      is_recurring: false,
+    },
+    "T23 Verifier"
+  );
+  const t23PastEvt = await ClinicalEventsService.createClinicalEvent(
+    {
+      title: "Cita Pasada T23",
+      category: "LAB_TEST",
+      event_datetime: "2026-01-10T15:30:00.000Z", // 09:30 CDMX
+      is_recurring: false,
+    },
+    "T23 Verifier"
+  );
+  const t23MedNull = await query<{ id: string }>(
+    `INSERT INTO medications (
+       name, presentation, dose_amount, frequency_type, frequency_value,
+       daily_consumption_rate, intake_rule, is_active, current_stock
+     ) VALUES ('Med Sin Stock T23', 'Tableta', 1, 'FIXED_HOURS', 24, 1, 'NONE', TRUE, NULL)
+     RETURNING id`
+  );
+  const t23MedCovered = await query<{ id: string }>(
+    `INSERT INTO medications (
+       name, presentation, dose_amount, frequency_type, frequency_value,
+       daily_consumption_rate, intake_rule, is_active, current_stock
+     ) VALUES ('Med Cobertura T23', 'Tableta', 1, 'FIXED_HOURS', 8, 3, 'NONE', TRUE, 42)
+     RETURNING id`
+  );
+  try {
+    const patientInvHtml =
+      await TelegramNotificationService.generateEstadoHtml(true);
+    const patientInvBtn = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92301,
+        message: {
+          message_id: 701,
+          from: { id: 100100001 },
+          chat: { id: 100100001, type: "private" },
+          text: "Estado de inventario",
+        },
+      },
+      null,
+      { skipSecretCheck: true }
+    );
+    const invHtmlBtn = patientInvBtn.statusHtml ?? "";
+    assert(
+      patientInvHtml.startsWith("<b>Estado de inventario</b>") &&
+        invHtmlBtn === patientInvHtml &&
+        patientInvHtml.includes("Med Cobertura T23: 42 tabletas (14 días)") &&
+        patientInvHtml.includes("<b>Sin stock registrado</b>") &&
+        patientInvHtml.includes("- Med Sin Stock T23") &&
+        !patientInvHtml.includes("Tomas pendientes hoy") &&
+        !patientInvHtml.includes("Próximas citas") &&
+        !patientInvHtml.includes("ESTADO CLINICO CONSOLIDADO") &&
+        !patientInvHtml.includes("(999 días)"),
+      `T23.1: Inventario PATIENT invalido:\n${patientInvHtml}`
+    );
+
+    const adminEstadoT23 =
+      await TelegramNotificationService.generateEstadoHtml(false);
+    assert(
+      adminEstadoT23.includes("[ESTADO CLINICO CONSOLIDADO") &&
+        adminEstadoT23.includes("1. BLOQUES PENDIENTES HOY") &&
+        adminEstadoT23.includes("2. INVENTARIO CRITICO") &&
+        adminEstadoT23.includes("3. PROXIMOS EVENTOS CLINICOS") &&
+        adminEstadoT23.includes("4. TEMAS DE SEGUIMIENTO ABIERTOS") &&
+        adminEstadoT23.includes("Cita Futura T23") &&
+        adminEstadoT23.includes("2027-01-22 10:00"),
+      "T23.2: generateEstadoHtml(false) (ADMIN) debe mantener su resumen consolidado y priorizar citas futuras"
+    );
+
+    const citasT23 = await TelegramNotificationService.handleWebhookUpdate(
+      {
+        update_id: 92302,
+        message: {
+          message_id: 702,
+          from: { id: 100100001 },
+          chat: { id: 100100001, type: "private" },
+          text: "/citas",
+        },
+      },
+      null,
+      { skipSecretCheck: true }
+    );
+    const citasHtml = citasT23.statusHtml ?? "";
+    const idxUpcoming = citasHtml.indexOf("<b>Próximas citas</b>");
+    const idxPending = citasHtml.indexOf("<b>Pendientes de confirmar</b>");
+    const idxFuture = citasHtml.indexOf("Cita Futura T23: 2027-01-22 10:00");
+    const idxPast = citasHtml.indexOf("Cita Pasada T23: 2026-01-10 09:30");
+    assert(
+      idxUpcoming !== -1 &&
+        idxPending !== -1 &&
+        idxFuture > idxUpcoming &&
+        idxFuture < idxPending &&
+        idxPast > idxPending &&
+        !citasHtml.includes("2027-01-22 16:00") &&
+        !citasHtml.includes("2026-01-10 15:30"),
+      `T23.3: /citas debe separar futuras y pasadas en CDMX:\n${citasHtml}`
+    );
+  } finally {
+    await ClinicalEventsService.deleteClinicalEvent(t23FutureEvt.id);
+    await ClinicalEventsService.deleteClinicalEvent(t23PastEvt.id);
+    if (t23MedNull.rows[0]?.id) {
+      await query(`DELETE FROM medications WHERE id = $1::uuid`, [
+        t23MedNull.rows[0].id,
+      ]);
+    }
+    if (t23MedCovered.rows[0]?.id) {
+      await query(`DELETE FROM medications WHERE id = $1::uuid`, [
+        t23MedCovered.rows[0].id,
+      ]);
+    }
+  }
+  console.log(
+    "  OK: Inventario dedicado PATIENT, resumen consolidado ADMIN y separacion de citas en /citas verificados."
+  );
+
   await closeDbForTests();
   console.log(
-    "\n=== TODAS LAS PRUEBAS (T1 - T22) PASARON EXITOSAMENTE ==="
+    "\n=== TODAS LAS PRUEBAS (T1 - T23) PASARON EXITOSAMENTE ==="
   );
 }
 

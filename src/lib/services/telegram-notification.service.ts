@@ -2225,7 +2225,93 @@ export class TelegramNotificationService {
     return { dispatched, failed, mode, errors: failureDetails };
   }
 
+  static async generatePatientInventoryHtml(): Promise<string> {
+    const medsRes = await query<{
+      name: string;
+      presentation: string;
+      current_stock: number | null;
+      days_of_supply_remaining: number | null;
+    }>(
+      `SELECT
+         name,
+         presentation,
+         current_stock::float8 AS current_stock,
+         days_of_supply_remaining::float8 AS days_of_supply_remaining
+       FROM medications
+       WHERE is_active = TRUE
+       ORDER BY
+         CASE WHEN current_stock IS NULL THEN 1 ELSE 0 END ASC,
+         days_of_supply_remaining ASC NULLS LAST,
+         name ASC`
+    );
+
+    const lines: string[] = ["<b>Estado de inventario</b>"];
+    if (medsRes.rows.length === 0) {
+      lines.push("", "No hay medicamentos activos registrados.");
+      return lines.join("\n");
+    }
+
+    const formatDaysSuffix = (days: number | null): string => {
+      if (days === null || !Number.isFinite(days) || days >= 999) return "";
+      const rounded = Math.round(days);
+      return ` (${rounded} ${rounded === 1 ? "día" : "días"})`;
+    };
+
+    const lowStock = medsRes.rows.filter(
+      (m) =>
+        m.current_stock !== null &&
+        m.days_of_supply_remaining !== null &&
+        m.days_of_supply_remaining <= 7
+    );
+    const covered = medsRes.rows.filter(
+      (m) =>
+        m.current_stock !== null &&
+        (m.days_of_supply_remaining === null ||
+          m.days_of_supply_remaining > 7)
+    );
+    const noStock = medsRes.rows.filter((m) => m.current_stock === null);
+
+    if (lowStock.length > 0) {
+      lines.push("", "<b>Por agotarse</b>");
+      for (const med of lowStock) {
+        const stockText = formatHumanDose(
+          med.current_stock as number,
+          med.presentation
+        );
+        lines.push(
+          `- ${escapeHtml(med.name)}: ${escapeHtml(stockText)}${formatDaysSuffix(med.days_of_supply_remaining)}`
+        );
+      }
+    }
+
+    if (covered.length > 0) {
+      lines.push("", "<b>Con cobertura</b>");
+      for (const med of covered) {
+        const stockText = formatHumanDose(
+          med.current_stock as number,
+          med.presentation
+        );
+        lines.push(
+          `- ${escapeHtml(med.name)}: ${escapeHtml(stockText)}${formatDaysSuffix(med.days_of_supply_remaining)}`
+        );
+      }
+    }
+
+    if (noStock.length > 0) {
+      lines.push("", "<b>Sin stock registrado</b>");
+      for (const med of noStock) {
+        lines.push(`- ${escapeHtml(med.name)}`);
+      }
+    }
+
+    return lines.join("\n");
+  }
+
   static async generateEstadoHtml(isPatient = false): Promise<string> {
+    if (isPatient) {
+      return this.generatePatientInventoryHtml();
+    }
+
     const todayStr = getClinicalDateParts("America/Mexico_City").dateStr;
     const { DoseClusteringService } = await import(
       "./dose-clustering.service"
@@ -2259,6 +2345,7 @@ export class TelegramNotificationService {
         category: EventCategory;
         event_datetime_local: string;
         specialist_or_center: string | null;
+        is_past: boolean;
       }>;
       topics: Array<{
         title: string;
@@ -2316,10 +2403,13 @@ export class TelegramNotificationService {
            title,
            category,
            TO_CHAR(event_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') AS event_datetime_local,
-           specialist_or_center
+           specialist_or_center,
+           (event_datetime < NOW()) AS is_past
          FROM clinical_events
          WHERE is_completed = FALSE
-         ORDER BY event_datetime ASC
+         ORDER BY
+           CASE WHEN event_datetime < NOW() THEN 1 ELSE 0 END ASC,
+           event_datetime ASC
          LIMIT 5
        ),
        topics_cte AS (
@@ -2360,79 +2450,6 @@ export class TelegramNotificationService {
     const pendingDataRes = { rows: payload.pending_data ?? [] };
     const eventsRes = { rows: payload.events ?? [] };
     const topicsRes = { rows: payload.topics ?? [] };
-
-    if (isPatient) {
-      const patientBlocks = new Map<
-        string,
-        { timeHHMM: string; items: string[] }
-      >();
-      for (const row of pendingRes.rows) {
-        const key = row.cluster_id ?? "UNCLUSTERED";
-        const timeHHMM = (row.anchor_time ?? "00:00").slice(0, 5);
-        const existing = patientBlocks.get(key) ?? { timeHHMM, items: [] };
-        const doseText = formatHumanDose(
-          row.quantity_deducted,
-          row.presentation
-        );
-        const ruleSuffix = formatIntakeRuleSuffix(row.intake_rule);
-        existing.items.push(
-          `- ${escapeHtml(row.med_name)}: ${escapeHtml(doseText)}${escapeHtml(ruleSuffix)}`
-        );
-        patientBlocks.set(key, existing);
-      }
-
-      const pLines: string[] = ["<b>Estado de inventario</b>"];
-
-      if (lowStockRes.rows.length > 0) {
-        pLines.push("", "<b>Por agotarse</b>");
-        for (const med of lowStockRes.rows) {
-          const stockText = formatHumanDose(
-            med.current_stock,
-            med.presentation
-          );
-          pLines.push(
-            `- ${escapeHtml(med.name)}: ${escapeHtml(stockText)} (${med.days_of_supply_remaining} días estimados)`
-          );
-        }
-      } else {
-        pLines.push("", "Todos los medicamentos con stock registrado tienen cobertura suficiente.");
-      }
-
-      if (pendingDataRes.rows.length > 0) {
-        pLines.push("", "<b>Datos por completar</b>");
-        for (const pm of pendingDataRes.rows) {
-          const missing: string[] = [];
-          if (pm.current_stock === null) missing.push("stock");
-          if (pm.package_price === null) missing.push("precio");
-          if (pm.units_per_package === null) missing.push("unidades por envase");
-          pLines.push(
-            `- ${escapeHtml(pm.name)}: falta ${escapeHtml(missing.join(", "))}`
-          );
-        }
-      }
-
-      if (patientBlocks.size > 0) {
-        pLines.push("", "<b>Tomas pendientes hoy</b>");
-        for (const block of patientBlocks.values()) {
-          pLines.push(`${escapeHtml(block.timeHHMM)}`);
-          pLines.push(...block.items);
-        }
-      }
-
-      if (eventsRes.rows.length > 0) {
-        pLines.push("", "<b>Próximas citas</b>");
-        for (const evt of eventsRes.rows) {
-          const spec = evt.specialist_or_center
-            ? ` (${escapeHtml(evt.specialist_or_center)})`
-            : "";
-          pLines.push(
-            `- ${escapeHtml(evt.title)}: ${escapeHtml(evt.event_datetime_local)}${spec}`
-          );
-        }
-      }
-
-      return pLines.join("\n");
-    }
 
     const groupedBlocks = new Map<
       string,
@@ -2488,8 +2505,9 @@ export class TelegramNotificationService {
         const spec = evt.specialist_or_center
           ? ` | ${escapeHtml(evt.specialist_or_center)}`
           : "";
+        const pastMark = evt.is_past ? " (pendiente de confirmar)" : "";
         lines.push(
-          `<code>${escapeHtml(EVENT_CATEGORY_TAG[evt.category])}</code> <b>${escapeHtml(evt.title)}</b> | ${escapeHtml(dt)}${spec}`
+          `<code>${escapeHtml(EVENT_CATEGORY_TAG[evt.category])}</code> <b>${escapeHtml(evt.title)}</b> | ${escapeHtml(dt)}${spec}${pastMark}`
         );
       }
     }
@@ -4003,7 +4021,7 @@ export class TelegramNotificationService {
       }
 
       if (normalizedBtn === "proximas citas" || normalizedCmd === "/citas") {
-        const eventsRes = await query<{
+        type CitaRow = {
           id: string;
           title: string;
           category: EventCategory;
@@ -4012,42 +4030,64 @@ export class TelegramNotificationService {
           event_datetime_local: string;
           date_is_estimated: boolean;
           preparation_instructions: string | null;
-        }>(
+          is_past: boolean;
+        };
+
+        const eventsRes = await query<CitaRow>(
           `SELECT
              id, title, category, specialist_or_center, location_address,
              TO_CHAR(event_datetime AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD HH24:MI') AS event_datetime_local,
              date_is_estimated,
-             preparation_instructions
+             preparation_instructions,
+             (event_datetime < NOW()) AS is_past
            FROM clinical_events
            WHERE is_completed = FALSE
-           ORDER BY event_datetime ASC
-           LIMIT 10`
+           ORDER BY
+             CASE WHEN event_datetime < NOW() THEN 1 ELSE 0 END ASC,
+             event_datetime ASC
+           LIMIT 15`
         );
 
+        const formatEventLines = (evt: CitaRow): string[] => {
+          const dt = evt.event_datetime_local;
+          const spec = evt.specialist_or_center
+            ? ` (${escapeHtml(evt.specialist_or_center)})`
+            : "";
+          const flag = evt.date_is_estimated ? " (fecha estimada)" : "";
+          const itemLines = [
+            `- ${escapeHtml(evt.title)}: ${escapeHtml(dt)}${spec}${flag}`,
+          ];
+          if (evt.location_address) {
+            itemLines.push(`  Dirección: ${escapeHtml(evt.location_address)}`);
+          }
+          if (evt.preparation_instructions) {
+            itemLines.push(
+              `  Indicaciones: ${escapeHtml(evt.preparation_instructions)}`
+            );
+          }
+          return itemLines;
+        };
+
+        const upcomingEvents = eventsRes.rows.filter((e) => !e.is_past);
+        const pastEvents = eventsRes.rows.filter((e) => e.is_past);
         const lines: string[] = ["<b>Próximas citas</b>"];
 
-        if (eventsRes.rows.length === 0) {
+        if (upcomingEvents.length === 0 && pastEvents.length === 0) {
           lines.push("", "No tienes citas ni estudios próximos registrados.");
         } else {
-          lines.push("");
-          for (const evt of eventsRes.rows) {
-            const dt = evt.event_datetime_local;
-            const flag = evt.date_is_estimated ? " (estimada)" : "";
-            lines.push(
-              `- <b>${escapeHtml(evt.title)}</b>: ${escapeHtml(dt)}${flag}`
-            );
-            if (evt.specialist_or_center) {
-              lines.push(
-                `  Lugar o especialista: ${escapeHtml(evt.specialist_or_center)}`
-              );
+          if (upcomingEvents.length > 0) {
+            lines.push("");
+            for (const evt of upcomingEvents) {
+              lines.push(...formatEventLines(evt));
             }
-            if (evt.location_address) {
-              lines.push(`  Dirección: ${escapeHtml(evt.location_address)}`);
-            }
-            if (evt.preparation_instructions) {
-              lines.push(
-                `  Indicaciones: ${escapeHtml(evt.preparation_instructions)}`
-              );
+          } else {
+            lines.push("", "No tienes citas próximas programadas.");
+          }
+
+          if (pastEvents.length > 0) {
+            lines.push("", "<b>Pendientes de confirmar</b>");
+            for (const evt of pastEvents) {
+              lines.push(...formatEventLines(evt));
             }
           }
         }
