@@ -308,3 +308,4 @@ La suite `npm run verify` cubre **`T1` a `T26`**, incluyendo periodicidad, HMAC/
 
 - La carpeta `skills/` se gestiona localmente fuera de Git.
 - Este repositorio debe mantenerse **privado**, ya que `src/lib/db/seed.ts` contiene datos clinicos reales de linea base.
+- El diseno arquitectonico pendiente del futuro modulo de Estudios Clinicos, Biomarcadores e Imagenologia (tablas 20–23, ingesta `StudyImportPayloadV1`, Stealth RBAC y roadmap en 4 fases) se encuentra documentado en [CLINICAL_STUDIES_ARCHITECTURE_PLAN.md](./CLINICAL_STUDIES_ARCHITECTURE_PLAN.md).
